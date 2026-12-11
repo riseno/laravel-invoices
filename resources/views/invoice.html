@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>{{ invoice.title }} {{ invoice.number }}</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; margin: 0; padding: 40px; font-size: 14px; line-height: 1.45; }
+  .sheet { max-width: 800px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 32px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .number { font-size: 15px; color: #57606a; }
+  .draft { display: inline-block; margin-top: 8px; padding: 2px 8px; border: 1px solid #bf8700; color: #9a6700; border-radius: 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .dates { text-align: right; }
+  .dates div { margin-bottom: 2px; }
+  .label { color: #57606a; }
+  .parties { display: flex; gap: 48px; margin-bottom: 32px; }
+  .party { flex: 1; }
+  .party h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #57606a; margin: 0 0 6px; font-weight: 600; }
+  .party .name { font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #57606a; font-weight: 600; border-bottom: 1px solid #d0d7de; padding: 8px 6px; }
+  td { border-bottom: 1px solid #eaeef2; padding: 8px 6px; vertical-align: top; }
+  .numeric { text-align: right; white-space: nowrap; }
+  .totals { margin-left: auto; margin-top: 16px; width: 360px; }
+  .totals td { border: 0; padding: 4px 6px; }
+  .totals .grand td { border-top: 1px solid #1f2328; font-weight: 700; font-size: 16px; padding-top: 8px; }
+  .notes { margin-top: 32px; color: #424a53; white-space: pre-line; }
+  .notes h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #57606a; margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header>
+    <div>
+      <h1>{{ invoice.title }}</h1>
+      <div class="number">{{ invoice.number }}</div>
+      {% if invoice.credits %}<div class="number">Corrects invoice {{ invoice.credits }}</div>{% endif %}
+      {% if invoice.draft %}<div class="draft">Draft</div>{% endif %}
+    </div>
+    <div class="dates">
+      {% if invoice.issue_date %}<div><span class="label">Issued</span> {{ invoice.issue_date }}</div>{% endif %}
+      {% if invoice.supply_date %}<div><span class="label">Supplied</span> {{ invoice.supply_date }}</div>{% endif %}
+      {% if invoice.due_date %}<div><span class="label">Due</span> {{ invoice.due_date }}</div>{% endif %}
+    </div>
+  </header>
+
+  <section class="parties">
+    {% for heading, party in [("From", invoice.seller), ("To", invoice.buyer)] %}
+    <div class="party">
+      <h2>{{ heading }}</h2>
+      <div class="name">{{ party.name }}</div>
+      {% for line in party.address %}<div>{{ line }}</div>{% endfor %}
+      {% if party.tax_id %}<div><span class="label">Tax ID</span> {{ party.tax_id }}</div>{% endif %}
+      {% if party.email %}<div>{{ party.email }}</div>{% endif %}
+    </div>
+    {% endfor %}
+  </section>
+
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Description</th>
+        <th class="numeric">Quantity</th>
+        <th class="numeric">Unit price</th>
+        <th class="numeric">Discount</th>
+        <th>Tax</th>
+        <th class="numeric">Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for line in invoice.lines %}
+      <tr>
+        <td>{{ line.number }}</td>
+        <td>{{ line.description }}</td>
+        <td class="numeric">{{ line.quantity }}{% if line.unit %} {{ line.unit }}{% endif %}</td>
+        <td class="numeric">{{ line.unit_price }}</td>
+        <td class="numeric">{{ line.discount or "" }}</td>
+        <td>{{ line.taxes | join(", ") }}</td>
+        <td class="numeric">{{ line.amount }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <table class="totals">
+    <tr><td>Subtotal</td><td class="numeric">{{ invoice.subtotal }}</td></tr>
+    {% for tax in invoice.taxes %}
+    <tr><td>{{ tax.label }} <span class="label">on {{ tax.base }}</span></td><td class="numeric">{{ tax.amount }}</td></tr>
+    {% endfor %}
+    <tr class="grand"><td>Total {{ invoice.currency }}</td><td class="numeric">{{ invoice.total }}</td></tr>
+  </table>
+
+  {% if invoice.payment_terms %}
+  <div class="notes"><h2>Payment</h2>{{ invoice.payment_terms }}</div>
+  {% endif %}
+  {% if invoice.notes %}
+  <div class="notes"><h2>Notes</h2>{{ invoice.notes }}</div>
+  {% endif %}
+</div>
+</body>
+</html>

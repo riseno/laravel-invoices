@@ -1,0 +1,355 @@
+//! laravel-ticketing's orders as invoices, and their refunds as credit notes (the `ticketing`
+//! feature). An order's lines map one to one: each ticket or seat line, or each ticket line of a
+//! bundle, becomes an invoice line with its discount and its taxes as checkout worked them out,
+//! and each fee the buyer paid becomes a line with its taxes. Nothing is priced again, so the
+//! invoice comes to exactly what the buyer was charged.
+
+use laravel_currency::{Money, Rounding};
+use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, Ticket};
+
+use crate::models::Fixed;
+use crate::models::totals::{self, ToPrice};
+use crate::{Error, Invoice, InvoiceKind, Line, PendingInvoice, Tax, TaxRounding};
+
+/// The table an invoice made from an order names as its source.
+const ORDERS: &str = "ticketing_orders";
+
+/// An order's line as an invoice's, with what it came to, and what a refund shares out by.
+struct Mapped {
+    line: Line,
+    fixed: Fixed,
+    /// For a fee, whether a refund gives back its share.
+    fee: Option<bool>,
+    ticket_type_id: Option<i64>,
+    seat_id: Option<i64>,
+}
+
+impl Invoice {
+    /// A paid laravel-ticketing order as an invoice to issue: its lines one to one, with the
+    /// amounts checkout charged, in the order's currency. Give it its buyer, then issue it:
+    ///
+    /// ```no_run
+    /// use laravel_invoices::Invoice;
+    ///
+    /// # async fn example(order: laravel_ticketing::Order, user: impl laravel_invoices::HasInvoices) -> laravel::Result<()> {
+    /// let invoice = Invoice::for_order(&order).await?.buyer(&user).issue().await?;
+    /// assert_eq!(invoice.total, order.total);
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// An order that wasn't paid is refused with [`Error::Incomplete`], and one invoiced
+    /// already with [`Error::Transition`].
+    pub async fn for_order(order: &Order) -> laravel::Result<PendingInvoice> {
+        let name = format!("Order {}", order.id);
+        if !matches!(
+            order.status,
+            OrderStatus::Paid | OrderStatus::Refunding | OrderStatus::Refunded
+        ) {
+            return Err(Error::Incomplete {
+                invoice: name,
+                message: format!(
+                    "it's {}: invoice an order once it's paid",
+                    order.status.as_str()
+                ),
+            }
+            .into());
+        }
+        if let Some(invoice) = Self::of_order(order).await? {
+            return Err(invoice
+                .refuse(
+                    "made again",
+                    format!("it's {name}'s invoice already: credit it for a refund"),
+                )
+                .into());
+        }
+        let mapped = map(order).await?;
+        // Priced as the invoice will be: every tax is given, so the settings change nothing...
+        let lines: Vec<ToPrice> = mapped
+            .iter()
+            .map(|mapped| ToPrice {
+                description: mapped.line.description.clone(),
+                amount: mapped.fixed.amount,
+                taxes: mapped.line.taxes.clone(),
+                given: Some(mapped.fixed.taxes.clone()),
+            })
+            .collect();
+        let total = totals::price(
+            &lines,
+            order.total.currency,
+            TaxRounding::Line,
+            Rounding::HalfUp,
+        )?
+        .total;
+        if total != order.total {
+            return Err(Error::Incomplete {
+                invoice: name,
+                message: format!(
+                    "its lines don't add up to its total of {}: invoice it from its lines with Invoice::make() instead",
+                    order.total
+                ),
+            }
+            .into());
+        }
+        let mut pending = Self::make()
+            .currency(order.total.currency)
+            .source(ORDERS, order.id);
+        for mapped in mapped {
+            pending = pending.fixed_line(mapped.line, mapped.fixed);
+        }
+        Ok(pending)
+    }
+
+    /// The invoice made for a laravel-ticketing order, if one was.
+    ///
+    /// ```no_run
+    /// # async fn example(order: laravel_ticketing::Order) -> laravel::Result<()> {
+    /// if let Some(invoice) = laravel_invoices::Invoice::of_order(&order).await? {
+    ///     println!("{} is {}", order.id, invoice.name());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn of_order(order: &Order) -> laravel::Result<Option<Self>> {
+        Self::query()
+            .filter(
+                Self::source_type.eq(ORDERS)
+                    & Self::source_id.eq(order.id)
+                    & Self::kind.eq(InvoiceKind::Invoice),
+            )
+            .first()
+            .await
+    }
+
+    /// A credit note for a laravel-ticketing refund of the order this invoice was made for: it
+    /// gives back exactly the refund's `amount`, with its `tax`, shared over the invoice's
+    /// lines as the refund's tickets, fees and taxes were: the refund's tax over the lines'
+    /// taxes, its fees over the refundable fees, and the rest over the tickets.
+    ///
+    /// ```no_run
+    /// use laravel_ticketing::Order;
+    ///
+    /// # async fn example(refund: laravel_ticketing::Refund) -> laravel::Result<()> {
+    /// let order = Order::find_or_fail(refund.order_id).await?;
+    /// if let Some(invoice) = laravel_invoices::Invoice::of_order(&order).await? {
+    ///     let credit_note = invoice.credit_refund(&refund).await?;
+    ///     assert_eq!(credit_note.total, refund.amount);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn credit_refund(&self, refund: &Refund) -> laravel::Result<Self> {
+        if self.source_type.as_deref() != Some(ORDERS) || self.source_id != Some(refund.order_id) {
+            return Err(self
+                .refuse(
+                    "credited",
+                    format!(
+                        "it wasn't made for order {}, which the refund is of",
+                        refund.order_id
+                    ),
+                )
+                .into());
+        }
+        let order = Order::find_or_fail(refund.order_id).await?;
+        let mapped = map(&order).await?;
+        let tickets = refund.tickets().get().await?;
+        let mut credit = self
+            .credit()
+            .notes(format!("Refund of order {}: {}", order.id, refund.reason));
+        for (line, fixed) in shares(&mapped, refund, &tickets)? {
+            credit = credit.fixed_line(line, fixed);
+        }
+        credit.await
+    }
+}
+
+/// `order`'s lines as an invoice's, in order.
+async fn map(order: &Order) -> laravel::Result<Vec<Mapped>> {
+    let lines: Vec<OrderLine> = order.lines().get().await?;
+    let zero = Money::zero(order.total.currency).map_err(Error::from)?;
+    let under = |line: &OrderLine, kind: LineKind| -> Vec<&OrderLine> {
+        lines
+            .iter()
+            .filter(|child| child.kind == kind && child.parent == Some(line.number))
+            .collect()
+    };
+    let mut mapped = Vec::new();
+    for line in &lines {
+        let bundle = line.parent.and_then(|parent| {
+            lines
+                .iter()
+                .find(|up| up.number == parent && up.kind == LineKind::Bundle)
+        });
+        let (description, fee) = match line.kind {
+            LineKind::Ticket | LineKind::Seat if line.parent.is_none() => {
+                (line.description.clone(), None)
+            }
+            LineKind::Ticket | LineKind::Seat if bundle.is_some() => (
+                format!(
+                    "{}: {}",
+                    bundle.map_or("", |bundle| bundle.description.as_str()),
+                    line.description
+                ),
+                None,
+            ),
+            LineKind::Fee if !line.absorbed => (line.description.clone(), Some(line.refundable)),
+            _ => continue,
+        };
+        let discount = under(line, LineKind::Discount)
+            .iter()
+            .try_fold(zero, |sum, discount| sum.add(discount.amount.negate()))
+            .map_err(Error::from)?;
+        let taxes = under(line, LineKind::Tax);
+        let mut invoice_line = Line::new(description, line.unit_price).quantity(line.quantity);
+        for tax in &taxes {
+            let mut rate = Tax::new(
+                tax.description.clone(),
+                tax.percent.clone().unwrap_or_else(|| "0".to_owned()),
+            );
+            rate.inclusive = tax.inclusive;
+            invoice_line = invoice_line.tax(rate);
+        }
+        if !discount.is_zero() {
+            invoice_line = invoice_line.discount(discount);
+        }
+        mapped.push(Mapped {
+            line: invoice_line,
+            fixed: Fixed {
+                amount: line.amount.subtract(discount).map_err(Error::from)?,
+                discount,
+                taxes: taxes.iter().map(|tax| tax.amount).collect(),
+                credits_line_id: None,
+            },
+            fee,
+            ticket_type_id: line.ticket_type_id,
+            seat_id: line.seat_id,
+        });
+    }
+    Ok(mapped)
+}
+
+/// The credit note's lines for `refund`: its tax shared over the taxes of the lines a refund
+/// gives back of, its fees over the refundable fees, and what's left over the tickets, each by
+/// largest remainder, so they come to the refund exactly.
+fn shares(
+    mapped: &[Mapped],
+    refund: &Refund,
+    tickets: &[Ticket],
+) -> Result<Vec<(Line, Fixed)>, Error> {
+    let refundable: Vec<&Mapped> = mapped
+        .iter()
+        .filter(|line| line.fee != Some(false))
+        .collect();
+    let weight = |money: &Money| money.amount.unsigned_abs();
+    let taxes: Vec<(usize, usize)> = refundable
+        .iter()
+        .enumerate()
+        .flat_map(|(at, line)| (0..line.fixed.taxes.len()).map(move |index| (at, index)))
+        .collect();
+    let tax_shares = share(
+        refund.tax,
+        &taxes
+            .iter()
+            .map(|&(at, index)| weight(&refundable[at].fixed.taxes[index]))
+            .collect::<Vec<_>>(),
+    )?;
+    let fees: Vec<usize> = (0..refundable.len())
+        .filter(|&at| refundable[at].fee.is_some())
+        .collect();
+    let fee_shares = share(
+        refund.fees,
+        &fees
+            .iter()
+            .map(|&at| weight(&refundable[at].fixed.amount))
+            .collect::<Vec<_>>(),
+    )?;
+    let mut added = Money::zero(refund.amount.currency)?;
+    for (&(at, index), amount) in taxes.iter().zip(&tax_shares) {
+        if !refundable[at].line.taxes[index].inclusive {
+            added = added.add(*amount)?;
+        }
+    }
+    let rest = refund.amount.subtract(refund.fees)?.subtract(added)?;
+    let sold: Vec<usize> = (0..refundable.len())
+        .filter(|&at| refundable[at].fee.is_none())
+        .collect();
+    let sold_shares = share(
+        rest,
+        &sold
+            .iter()
+            .map(|&at| weight(&refundable[at].fixed.amount))
+            .collect::<Vec<_>>(),
+    )?;
+
+    let mut amounts = vec![Money::zero(refund.amount.currency)?; refundable.len()];
+    for (&at, amount) in fees
+        .iter()
+        .zip(fee_shares)
+        .chain(sold.iter().zip(sold_shares))
+    {
+        amounts[at] = amount;
+    }
+    let mut lines = Vec::new();
+    for (at, line) in refundable.iter().enumerate() {
+        let line_taxes: Vec<Money> = taxes
+            .iter()
+            .zip(&tax_shares)
+            .filter(|((of, _), _)| *of == at)
+            .map(|(_, amount)| *amount)
+            .collect();
+        if amounts[at].is_zero() && line_taxes.iter().all(|tax| tax.is_zero()) {
+            continue;
+        }
+        let count = tickets
+            .iter()
+            .filter(|ticket| {
+                Some(ticket.ticket_type_id) == line.ticket_type_id || line.ticket_type_id.is_none()
+            })
+            .filter(|ticket| line.seat_id.is_none() || ticket.seat_id == line.seat_id)
+            .count();
+        // Tickets by how many went back; fees and money alone as one of their share...
+        let mut credit = Line {
+            discount: None,
+            ..line.line.clone()
+        };
+        credit = if count == 0 || line.fee.is_some() {
+            Line {
+                unit_price: amounts[at],
+                ..credit
+            }
+            .quantity(1)
+        } else {
+            credit.quantity(count)
+        };
+        lines.push((
+            credit,
+            Fixed {
+                amount: amounts[at],
+                discount: Money::zero(refund.amount.currency)?,
+                taxes: line_taxes,
+                credits_line_id: None,
+            },
+        ));
+    }
+    Ok(lines)
+}
+
+/// `total` shared by `weights`, the leftovers to the largest remainders; evenly when every
+/// weight is zero, and nothing when there's nothing to share it over and nothing to share.
+fn share(total: Money, weights: &[u64]) -> Result<Vec<Money>, Error> {
+    if weights.is_empty() {
+        return if total.is_zero() {
+            Ok(Vec::new())
+        } else {
+            Err(Error::OverCredit {
+                invoice: "The refund".into(),
+                message: format!("gives back {total} that the order's invoice has no line for"),
+            })
+        };
+    }
+    let even;
+    let weights = if weights.iter().all(|weight| *weight == 0) {
+        even = vec![1; weights.len()];
+        &even
+    } else {
+        weights
+    };
+    Ok(total.allocate(weights)?)
+}

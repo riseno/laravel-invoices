@@ -1,0 +1,7 @@
+<p>Hello {{ invoice.buyer.name }},</p>
+
+<p>Please find attached {{ invoice.title | lower }} {{ invoice.number }} from {{ invoice.seller.name }}, for {{ invoice.total }}{% if invoice.due_date %}, due {{ invoice.due_date }}{% endif %}.</p>
+
+{% if invoice.payment_terms %}<p>{{ invoice.payment_terms }}</p>{% endif %}
+
+<p>Thank you,<br>{{ invoice.seller.name }}</p>

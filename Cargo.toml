@@ -1,0 +1,50 @@
+[package]
+name = "laravel-invoices"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99"
+description = "Invoices for Laravel Rust: gap-free numbering across servers, line items with discounts and taxes, totals per rate, credit notes, and HTML and PDF output that never changes after issue, on laravel-currency's Money."
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/riseno/laravel-invoices"
+homepage = "https://packages.atomesh.io/packages/laravel-invoices"
+keywords = ["laravel", "invoices", "invoice", "pdf", "billing"]
+categories = ["web-programming", "finance"]
+publish = false
+exclude = [".env", "*.sqlite*"]
+
+[package.metadata.docs.rs]
+# Models need a database driver to build.
+features = ["pdf", "organization", "ticketing", "laravel/database-sqlite"]
+
+[features]
+default = ["pdf"]
+# PDFs rendered in-process by Typst, with its fonts embedded.
+pdf = ["dep:typst", "dep:typst-assets", "dep:typst-layout", "dep:typst-pdf"]
+# laravel-organization's `Organization` as an invoice's seller.
+organization = ["dep:laravel-organization"]
+# laravel-ticketing's paid orders as invoices, and their refunds as credit notes.
+ticketing = ["dep:laravel-ticketing"]
+
+[dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
+laravel-currency = "0.1"
+laravel-organization = { version = "0.2", optional = true }
+# Its order lines, taxes and fees are on main for 0.2, which isn't on crates.io yet: pinned to
+# that commit until it is.
+laravel-ticketing = { git = "https://github.com/riseno/laravel-ticketing", rev = "d9ae384", default-features = false, optional = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tracing = "0.1"
+# Typst lays out the PDF, and typst-pdf writes it (PDF/A-3 with attachments, as Factur-X needs).
+typst = { version = "0.15", optional = true }
+typst-assets = { version = "0.15", features = ["fonts"], optional = true }
+typst-layout = { version = "0.15", optional = true }
+typst-pdf = { version = "0.15", optional = true }
+
+[dev-dependencies]
+laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database-sqlite", "minijinja"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+# The PDF smoke test reads the text back out.
+lopdf = { version = "0.48", default-features = false }

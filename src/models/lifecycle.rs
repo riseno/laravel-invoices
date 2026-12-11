@@ -1,0 +1,227 @@
+//! The steps an invoice takes: issued, then paid or void. Each is one conditional update of the
+//! invoice's row, which only a row in the status it moves from matches, so two servers taking
+//! the same step at once take it once.
+
+use laravel::db;
+use laravel::time::ToSpan;
+
+use crate::config::InvoicesConfig;
+use crate::models::builder::{price, write};
+use crate::numbering::{self, Numbering};
+use crate::{
+    Error, Invoice, InvoiceIssued, InvoiceKind, InvoiceLine, InvoicePaid, InvoiceStatus,
+    InvoiceVoided,
+};
+
+/// How many times a transaction that met a deadlock is tried.
+pub(crate) const ATTEMPTS: u32 = 5;
+
+impl Invoice {
+    /// Issue a draft: it gets the next number in its series, for its seller organization, and
+    /// its issue date; its totals are worked out once more, and from then on it never changes.
+    /// [`InvoiceIssued`] is dispatched once the transaction commits, and the PDF is rendered and
+    /// stored on `INVOICES_DISK`.
+    ///
+    /// The number is the database's: the series' counter row is taken by a conditional update
+    /// inside this transaction, so servers issuing at once in one series take turns, and a
+    /// transaction that rolls back gives its number back. Numbers have no gaps and no repeats.
+    ///
+    /// It fails with [`Error::Incomplete`] for a draft without lines, a buyer or a seller, and
+    /// [`Error::Transition`] for one another server has issued.
+    ///
+    /// ```no_run
+    /// # async fn example(draft: laravel_invoices::Invoice) -> laravel::Result<()> {
+    /// let invoice = draft.issue().await?;
+    /// println!("Issued {} on {:?}", invoice.name(), invoice.issue_date);
+    /// # Ok(()) }
+    /// ```
+    pub async fn issue(&self) -> laravel::Result<Self> {
+        let id = self.id;
+        let invoice = db::transaction_with_attempts(ATTEMPTS, async |_| issue(id).await).await?;
+        after_issue(&invoice).await?;
+        Ok(invoice)
+    }
+
+    /// Record that it's paid, now: an issued invoice becomes `paid`, and [`InvoicePaid`] is
+    /// dispatched. A credit note may be marked paid too, when its money has gone back.
+    ///
+    /// ```no_run
+    /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
+    /// let invoice = invoice.mark_paid().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn mark_paid(&self) -> laravel::Result<Self> {
+        let moved = Self::query()
+            .filter(Self::id.eq(self.id) & Self::status.eq(InvoiceStatus::Issued))
+            .update()
+            .status(InvoiceStatus::Paid)
+            .paid_at(laravel::now().timestamp())
+            .await?;
+        let invoice = self.moved(moved, "marked paid").await?;
+        InvoicePaid {
+            invoice: invoice.clone(),
+        }
+        .dispatch()
+        .await?;
+        Ok(invoice)
+    }
+
+    /// Cancel an issued invoice that's unpaid and has no credit notes: it becomes `void`, keeps
+    /// its number, so the series has no gap, and [`InvoiceVoided`] is dispatched. Where the law
+    /// says an issued invoice is only ever corrected by a credit note, [`credit`](Self::credit)
+    /// it instead.
+    ///
+    /// ```no_run
+    /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
+    /// let invoice = invoice.void().await?;
+    /// # Ok(()) }
+    /// ```
+    pub async fn void(&self) -> laravel::Result<Self> {
+        let moved = Self::query()
+            .filter(
+                Self::id.eq(self.id)
+                    & Self::status.eq(InvoiceStatus::Issued)
+                    & Self::kind.eq(InvoiceKind::Invoice)
+                    & Self::credited.amount.eq(0),
+            )
+            .update()
+            .status(InvoiceStatus::Void)
+            .voided_at(laravel::now().timestamp())
+            .await?;
+        let invoice = self.moved(moved, "voided").await?;
+        InvoiceVoided {
+            invoice: invoice.clone(),
+        }
+        .dispatch()
+        .await?;
+        Ok(invoice)
+    }
+
+    /// The invoice as it is after a step's conditional update, which moved `moved` rows: one,
+    /// or none when it wasn't in the status the step moves from, as [`Error::Transition`] says.
+    async fn moved(&self, moved: u64, action: &'static str) -> laravel::Result<Self> {
+        let invoice = Self::find_or_fail(self.id).await?;
+        if moved == 1 {
+            return Ok(invoice);
+        }
+        let message = match (invoice.status, invoice.kind) {
+            (InvoiceStatus::Draft, _) => "it's a draft: issue() it first, or delete it".to_owned(),
+            (InvoiceStatus::Paid, _) if action == "voided" => {
+                "it's paid: give the money back with invoice.credit() instead".to_owned()
+            }
+            (InvoiceStatus::Issued, InvoiceKind::CreditNote) => {
+                "a credit note stands once issued: issue an invoice for what it gave back too much"
+                    .to_owned()
+            }
+            (InvoiceStatus::Issued, _) if action == "voided" => {
+                "it has credit notes: credit what's left of it instead".to_owned()
+            }
+            (status, _) => format!("it's {status} already"),
+        };
+        Err(invoice.refuse(action, message).into())
+    }
+}
+
+/// Issue the draft `id`, in the caller's transaction.
+pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
+    let now = laravel::now();
+    // The guarded transition first: it takes the invoice's row, so a second server issuing the
+    // same draft waits, then matches nothing...
+    let moved = Invoice::query()
+        .filter(Invoice::id.eq(id) & Invoice::status.eq(InvoiceStatus::Draft))
+        .update()
+        .status(InvoiceStatus::Issued)
+        .issued_at(now.timestamp())
+        .await?;
+    let invoice = Invoice::find_or_fail(id).await?;
+    if moved == 0 {
+        return Err(invoice
+            .refuse("issued", format!("it's {} already", invoice.status))
+            .into());
+    }
+    let incomplete = |message: &str| Error::Incomplete {
+        invoice: format!("Draft {id}"),
+        message: message.to_owned(),
+    };
+    let lines = invoice.lines().order_by(InvoiceLine::id).get().await?;
+    if lines.is_empty() {
+        return Err(
+            incomplete("it has no lines: add one with invoice.add_line(Line::new(..))").into(),
+        );
+    }
+    if invoice.buyer.name.trim().is_empty() {
+        return Err(incomplete(
+            "it has no buyer: give one with .buyer(&user) or .buyer(Party::new(..))",
+        )
+        .into());
+    }
+    if invoice.seller.name.trim().is_empty() {
+        return Err(incomplete(
+            "it has no seller: set INVOICES_SELLER_NAME and the other INVOICES_SELLER_* settings, or give one with .seller(..)",
+        )
+        .into());
+    }
+
+    let config = InvoicesConfig::current();
+    let priced = price(&invoice, &lines, &config)?;
+    write(&invoice, &lines, &priced).await?;
+
+    // The number last, so the series' counter is held for as short a time as can be...
+    let numbering = laravel::resolve::<Numbering>().await?;
+    let series = numbering.get(&invoice.series)?;
+    let today = now.with_time_zone(config.timezone()?).date();
+    let taken = numbering::take(&invoice.series, series, invoice.organization_id, today).await?;
+    let due_date = match (invoice.due_date, invoice.kind) {
+        (Some(date), _) => Some(date),
+        (None, InvoiceKind::CreditNote) => None,
+        (None, InvoiceKind::Invoice) => {
+            let days = invoice.due_days.unwrap_or(config.due_days);
+            Some(
+                taken
+                    .date
+                    .checked_add(days.days())
+                    .map_err(|error| laravel::Error::msg(error.to_string()))?,
+            )
+        }
+    };
+    Invoice::query()
+        .filter(Invoice::id.eq(id))
+        .update()
+        .number(taken.number)
+        .sequence(taken.sequence)
+        .counter_id(taken.counter)
+        .issue_date(taken.date)
+        .due_date(due_date)
+        .await?;
+
+    let invoice = Invoice::find_or_fail(id).await?;
+    InvoiceIssued {
+        invoice: invoice.clone(),
+    }
+    .dispatch()
+    .await?;
+    Ok(invoice)
+}
+
+/// Once the issue has committed, render the invoice's PDF and keep it, when the `pdf` feature
+/// is on. A failure is logged and left for the first download, mail or `invoices:pdf` to
+/// render it again: the invoice is issued either way.
+pub(crate) async fn after_issue(invoice: &Invoice) -> laravel::Result<()> {
+    #[cfg(feature = "pdf")]
+    {
+        let id = invoice.id;
+        db::after_commit(async move || {
+            if let Err(error) = crate::render::store(id).await {
+                tracing::warn!(
+                    invoice = id,
+                    "the issued invoice's PDF wasn't stored: {error}"
+                );
+            }
+            Ok(())
+        })
+        .await?;
+    }
+    #[cfg(not(feature = "pdf"))]
+    let _ = invoice;
+    Ok(())
+}

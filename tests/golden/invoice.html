@@ -1,0 +1,132 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Invoice INV-2026-00001</title>
+<style>
+  body { font-family: -apple-system, "Segoe UI", Helvetica, Arial, sans-serif; color: #1f2328; margin: 0; padding: 40px; font-size: 14px; line-height: 1.45; }
+  .sheet { max-width: 800px; margin: 0 auto; }
+  header { display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 32px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  .number { font-size: 15px; color: #57606a; }
+  .draft { display: inline-block; margin-top: 8px; padding: 2px 8px; border: 1px solid #bf8700; color: #9a6700; border-radius: 4px; font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; }
+  .dates { text-align: right; }
+  .dates div { margin-bottom: 2px; }
+  .label { color: #57606a; }
+  .parties { display: flex; gap: 48px; margin-bottom: 32px; }
+  .party { flex: 1; }
+  .party h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #57606a; margin: 0 0 6px; font-weight: 600; }
+  .party .name { font-weight: 600; }
+  table { width: 100%; border-collapse: collapse; }
+  th { text-align: left; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; color: #57606a; font-weight: 600; border-bottom: 1px solid #d0d7de; padding: 8px 6px; }
+  td { border-bottom: 1px solid #eaeef2; padding: 8px 6px; vertical-align: top; }
+  .numeric { text-align: right; white-space: nowrap; }
+  .totals { margin-left: auto; margin-top: 16px; width: 360px; }
+  .totals td { border: 0; padding: 4px 6px; }
+  .totals .grand td { border-top: 1px solid #1f2328; font-weight: 700; font-size: 16px; padding-top: 8px; }
+  .notes { margin-top: 32px; color: #424a53; white-space: pre-line; }
+  .notes h2 { font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: #57606a; margin: 0 0 4px; }
+</style>
+</head>
+<body>
+<div class="sheet">
+  <header>
+    <div>
+      <h1>Invoice</h1>
+      <div class="number">INV-2026-00001</div>
+      
+      
+    </div>
+    <div class="dates">
+      <div><span class="label">Issued</span> 11 December 2026</div>
+      <div><span class="label">Supplied</span> 30 November 2026</div>
+      <div><span class="label">Due</span> 10 January 2027</div>
+    </div>
+  </header>
+
+  <section class="parties">
+    
+    <div class="party">
+      <h2>From</h2>
+      <div class="name">Studio Nord GmbH</div>
+      <div>Lindenstraße 12</div><div>10115 Berlin</div><div>DE</div>
+      <div><span class="label">Tax ID</span> DE123456789</div>
+      <div>billing@studio-nord.example</div>
+    </div>
+    
+    <div class="party">
+      <h2>To</h2>
+      <div class="name">Acme SARL</div>
+      <div>12 rue de la Paix</div><div>75002 Paris</div><div>FR</div>
+      <div><span class="label">Tax ID</span> FR12345678901</div>
+      <div>compta@acme.example</div>
+    </div>
+    
+  </section>
+
+  <table>
+    <thead>
+      <tr>
+        <th>#</th>
+        <th>Description</th>
+        <th class="numeric">Quantity</th>
+        <th class="numeric">Unit price</th>
+        <th class="numeric">Discount</th>
+        <th>Tax</th>
+        <th class="numeric">Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      
+      <tr>
+        <td>1</td>
+        <td>Consulting</td>
+        <td class="numeric">3 hour</td>
+        <td class="numeric">€1,200.00</td>
+        <td class="numeric"></td>
+        <td>VAT 20%</td>
+        <td class="numeric">€3,600.00</td>
+      </tr>
+      
+      <tr>
+        <td>2</td>
+        <td>Hosting</td>
+        <td class="numeric">12 month</td>
+        <td class="numeric">€20.00</td>
+        <td class="numeric">-10%</td>
+        <td>VAT 20%</td>
+        <td class="numeric">€216.00</td>
+      </tr>
+      
+      <tr>
+        <td>3</td>
+        <td>Books</td>
+        <td class="numeric">1</td>
+        <td class="numeric">€49.99</td>
+        <td class="numeric"></td>
+        <td>VAT 5.5%</td>
+        <td class="numeric">€49.99</td>
+      </tr>
+      
+    </tbody>
+  </table>
+
+  <table class="totals">
+    <tr><td>Subtotal</td><td class="numeric">€3,865.99</td></tr>
+    
+    <tr><td>VAT 20% <span class="label">on €3,816.00</span></td><td class="numeric">€763.20</td></tr>
+    
+    <tr><td>VAT 5.5% <span class="label">on €49.99</span></td><td class="numeric">€2.75</td></tr>
+    
+    <tr class="grand"><td>Total EUR</td><td class="numeric">€4,631.94</td></tr>
+  </table>
+
+  
+  <div class="notes"><h2>Payment</h2>Bank transfer to DE89 3704 0044 0532 0130 00 within 30 days.</div>
+  
+  
+  <div class="notes"><h2>Notes</h2>Thank you for your business.</div>
+  
+</div>
+</body>
+</html>

@@ -1,0 +1,175 @@
+use laravel::config::Section;
+use laravel_currency::Rounding;
+
+use crate::{Error, Party, TaxRounding};
+
+/// The package's settings, read from the environment. Change them in `with_config` with
+/// `config.section_mut::<InvoicesConfig>()`.
+///
+/// | Variable | Default | What it sets |
+/// | --- | --- | --- |
+/// | `INVOICES_SELLER_NAME` | | The seller's name, on every invoice that doesn't name another |
+/// | `INVOICES_SELLER_ADDRESS` | | Its street lines, separated by `\|` |
+/// | `INVOICES_SELLER_CITY`, `INVOICES_SELLER_POSTCODE`, `INVOICES_SELLER_REGION` | | Its city, postcode, and state or province |
+/// | `INVOICES_SELLER_COUNTRY` | | Its country's ISO 3166 code, such as `FR` |
+/// | `INVOICES_SELLER_TAX_ID` | | Its VAT or sales tax number |
+/// | `INVOICES_SELLER_EMAIL` | | Its billing address |
+/// | `INVOICES_NUMBER` | `INV-{year}-{number:5}` | How invoices are numbered |
+/// | `INVOICES_CREDIT_NOTE_NUMBER` | `CN-{year}-{number:5}` | How credit notes are numbered |
+/// | `INVOICES_RESET` | `yearly` | When both start again from 1: `yearly` or `never` |
+/// | `INVOICES_TAX_ROUNDING` | `total` | `total`: each rate's tax rounded once on the invoice, as EN 16931 does; `line`: each line's rounded and added up |
+/// | `INVOICES_ROUNDING` | `half_up` | The rounding mode, as laravel-currency names them: `half_up`, `half_even`, `down`... |
+/// | `INVOICES_DUE_DAYS` | `30` | Days from issue to the due date, when an invoice doesn't say |
+/// | `INVOICES_TIMEZONE` | `UTC` | The timezone an invoice's issue date is in |
+/// | `INVOICES_LOCALE` | `en` | The locale money is shown in on invoices |
+/// | `INVOICES_DISK` | the default disk | The storage disk issued PDFs are kept on |
+/// | `INVOICES_PATH` | `invoices` | The directory on it |
+///
+/// A setting that isn't one of these values stops the application starting, with an error that
+/// names it.
+///
+/// ```no_run
+/// use laravel::Application;
+/// use laravel_invoices::InvoicesConfig;
+///
+/// let app = Application::configure().with_config(|config, _| {
+///     let invoices = config.section_mut::<InvoicesConfig>();
+///     invoices.number = "{year}/{number:4}".to_owned();
+///     invoices.tax_rounding = "line".to_owned();
+/// });
+/// # let _ = app;
+/// ```
+#[derive(Clone, Debug, Section)]
+#[non_exhaustive]
+pub struct InvoicesConfig {
+    /// The seller's name.
+    #[env("INVOICES_SELLER_NAME")]
+    pub seller_name: Option<String>,
+    /// The seller's street lines.
+    #[env("INVOICES_SELLER_ADDRESS", separator = "|")]
+    pub seller_address: Vec<String>,
+    /// The seller's city.
+    #[env("INVOICES_SELLER_CITY")]
+    pub seller_city: Option<String>,
+    /// The seller's postcode.
+    #[env("INVOICES_SELLER_POSTCODE")]
+    pub seller_postcode: Option<String>,
+    /// The seller's state, province or county.
+    #[env("INVOICES_SELLER_REGION")]
+    pub seller_region: Option<String>,
+    /// The seller's country, as an ISO 3166 code.
+    #[env("INVOICES_SELLER_COUNTRY")]
+    pub seller_country: Option<String>,
+    /// The seller's VAT or sales tax number.
+    #[env("INVOICES_SELLER_TAX_ID")]
+    pub seller_tax_id: Option<String>,
+    /// The seller's billing address.
+    #[env("INVOICES_SELLER_EMAIL")]
+    pub seller_email: Option<String>,
+    /// How invoices are numbered.
+    #[env("INVOICES_NUMBER", default = "INV-{year}-{number:5}")]
+    pub number: String,
+    /// How credit notes are numbered.
+    #[env("INVOICES_CREDIT_NOTE_NUMBER", default = "CN-{year}-{number:5}")]
+    pub credit_note_number: String,
+    /// When numbering starts again from 1: `yearly` or `never`.
+    #[env("INVOICES_RESET", default = "yearly")]
+    pub reset: String,
+    /// `total` or `line`.
+    #[env("INVOICES_TAX_ROUNDING", default = "total")]
+    pub tax_rounding: String,
+    /// The rounding mode, as laravel-currency's `Rounding` names it in snake case.
+    #[env("INVOICES_ROUNDING", default = "half_up")]
+    pub rounding: String,
+    /// Days from issue to the due date.
+    #[env("INVOICES_DUE_DAYS", default = 30)]
+    pub due_days: i64,
+    /// The timezone of issue dates.
+    #[env("INVOICES_TIMEZONE", default = "UTC")]
+    pub timezone: String,
+    /// The locale money is shown in.
+    #[env("INVOICES_LOCALE", default = "en")]
+    pub locale: String,
+    /// The disk issued PDFs are kept on; the default disk when unset.
+    #[env("INVOICES_DISK")]
+    pub disk: Option<String>,
+    /// The directory on the disk.
+    #[env("INVOICES_PATH", default = "invoices")]
+    pub path: String,
+}
+
+impl InvoicesConfig {
+    /// The settings of the running application.
+    pub(crate) fn current() -> Self {
+        laravel::config().section::<Self>().clone()
+    }
+
+    /// The seller the settings describe.
+    pub(crate) fn seller(&self) -> Party {
+        Party {
+            name: self.seller_name.clone().unwrap_or_default(),
+            address: self.seller_address.clone(),
+            city: self.seller_city.clone(),
+            postcode: self.seller_postcode.clone(),
+            region: self.seller_region.clone(),
+            country: self.seller_country.as_deref().map(str::to_uppercase),
+            tax_id: self.seller_tax_id.clone(),
+            email: self.seller_email.clone(),
+        }
+    }
+
+    /// `INVOICES_TAX_ROUNDING` as a method.
+    pub(crate) fn tax_rounding(&self) -> Result<TaxRounding, Error> {
+        named(
+            "INVOICES_TAX_ROUNDING",
+            &self.tax_rounding,
+            "`total` or `line`",
+        )
+    }
+
+    /// `INVOICES_ROUNDING` as a mode.
+    pub(crate) fn rounding(&self) -> Result<Rounding, Error> {
+        named(
+            "INVOICES_ROUNDING",
+            &self.rounding,
+            "a rounding mode such as `half_up`, `half_even`, `up` or `down`",
+        )
+    }
+
+    /// `INVOICES_TIMEZONE` as a timezone.
+    pub(crate) fn timezone(&self) -> Result<laravel::time::tz::TimeZone, Error> {
+        laravel::time::tz::TimeZone::get(&self.timezone).map_err(|_| {
+            Error::config(
+                "INVOICES_TIMEZONE",
+                format!(
+                    "is `{}`: give an IANA timezone such as Europe/Paris",
+                    self.timezone
+                ),
+            )
+        })
+    }
+
+    /// Every setting the package reads, checked, for the boot check.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        self.tax_rounding()?;
+        self.rounding()?;
+        self.timezone()?;
+        if !(0..=3650).contains(&self.due_days) {
+            return Err(Error::config(
+                "INVOICES_DUE_DAYS",
+                format!("is {}: give a number of days from 0 to 3650", self.due_days),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// `value`, a serde name such as `half_up`, as a `T`, or the setting's error.
+fn named<T: serde::de::DeserializeOwned>(
+    setting: &str,
+    value: &str,
+    expected: &str,
+) -> Result<T, Error> {
+    serde_json::from_value(serde_json::Value::String(value.trim().to_lowercase()))
+        .map_err(|_| Error::config(setting, format!("is `{value}`: give {expected}")))
+}
