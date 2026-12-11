@@ -20,10 +20,13 @@ use crate::{Error, Party, TaxRounding};
 /// | `INVOICES_TAX_ROUNDING` | `total` | `total`: each rate's tax rounded once on the invoice, as EN 16931 does; `line`: each line's rounded and added up |
 /// | `INVOICES_ROUNDING` | `half_up` | The rounding mode, as laravel-currency names them: `half_up`, `half_even`, `down`... |
 /// | `INVOICES_DUE_DAYS` | `30` | Days from issue to the due date, when an invoice doesn't say |
+/// | `INVOICES_ALLOW_VOID` | `false` | Whether `invoice.void()` may cancel an unpaid invoice; off, a credit note corrects it |
 /// | `INVOICES_TIMEZONE` | `UTC` | The timezone an invoice's issue date is in |
 /// | `INVOICES_LOCALE` | `en` | The locale money is shown in on invoices |
 /// | `INVOICES_DISK` | the default disk | The storage disk issued PDFs are kept on |
 /// | `INVOICES_PATH` | `invoices` | The directory on it |
+/// | `INVOICES_DOWNLOAD_PATH` | `/invoices/{invoice}/download` | The signed download route's path, with `{invoice}` in it |
+/// | `INVOICES_DOWNLOAD_ROUTE` | `true` | Whether the package registers that route; `false` to route `laravel_invoices::download` yourself |
 ///
 /// A setting that isn't one of these values stops the application starting, with an error that
 /// names it.
@@ -36,6 +39,7 @@ use crate::{Error, Party, TaxRounding};
 ///     let invoices = config.section_mut::<InvoicesConfig>();
 ///     invoices.number = "{year}/{number:4}".to_owned();
 ///     invoices.tax_rounding = "line".to_owned();
+///     invoices.allow_void = true;
 /// });
 /// # let _ = app;
 /// ```
@@ -84,6 +88,10 @@ pub struct InvoicesConfig {
     /// Days from issue to the due date.
     #[env("INVOICES_DUE_DAYS", default = 30)]
     pub due_days: i64,
+    /// Whether `invoice.void()` may cancel an issued invoice. Off by default: where the law
+    /// corrects an issued invoice only with a credit note, as in France and Germany, leave it off.
+    #[env("INVOICES_ALLOW_VOID", default = false)]
+    pub allow_void: bool,
     /// The timezone of issue dates.
     #[env("INVOICES_TIMEZONE", default = "UTC")]
     pub timezone: String,
@@ -96,6 +104,12 @@ pub struct InvoicesConfig {
     /// The directory on the disk.
     #[env("INVOICES_PATH", default = "invoices")]
     pub path: String,
+    /// The signed download route's path, which names the invoice as `{invoice}`.
+    #[env("INVOICES_DOWNLOAD_PATH", default = "/invoices/{invoice}/download")]
+    pub download_path: String,
+    /// Whether the package registers the download route, with the `pdf` feature.
+    #[env("INVOICES_DOWNLOAD_ROUTE", default = true)]
+    pub download_route: bool,
 }
 
 impl InvoicesConfig {
@@ -158,6 +172,15 @@ impl InvoicesConfig {
             return Err(Error::config(
                 "INVOICES_DUE_DAYS",
                 format!("is {}: give a number of days from 0 to 3650", self.due_days),
+            ));
+        }
+        if self.download_route && !self.download_path.contains("{invoice}") {
+            return Err(Error::config(
+                "INVOICES_DOWNLOAD_PATH",
+                format!(
+                    "is `{}`: give a path with {{invoice}} in it, such as /billing/{{invoice}}/pdf, or set INVOICES_DOWNLOAD_ROUTE=false and route laravel_invoices::download yourself",
+                    self.download_path
+                ),
             ));
         }
         Ok(())

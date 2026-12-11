@@ -3,7 +3,8 @@
 
 mod common;
 
-use common::{Cluster, application, cluster, eur, vat};
+use common::{Cluster, application, cluster, cluster_with, eur, vat};
+use laravel::http::middleware::ValidateSignature;
 use laravel::mail;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -202,6 +203,68 @@ async fn the_download_route_takes_a_signed_link_only() {
 
     app.travel(8.days());
     app.get(&link).await.assert_forbidden();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_download_route_is_at_the_path_the_settings_give_or_the_applications_own() {
+    let signed = async |cluster: &Cluster, invoice: &Invoice| {
+        cluster
+            .on(0, async || {
+                url::temporary_signed_route(laravel_invoices::download, 7.days(), invoice).unwrap()
+            })
+            .await
+    };
+    let moved = cluster_with(1, |builder, _| {
+        builder.with_env("INVOICES_DOWNLOAD_PATH", "/billing/{invoice}/pdf")
+    })
+    .await;
+    moved.travel_to("2026-12-11T09:30:00Z");
+    let invoice = moved.on(0, async || acme().issue().await.unwrap()).await;
+    let link = signed(&moved, &invoice).await;
+    assert!(
+        link.contains(&format!("/billing/{}/pdf?", invoice.id)),
+        "{link}"
+    );
+    let app = moved.app();
+    app.get(&link)
+        .await
+        .assert_ok()
+        .assert_download("INV-2026-00001.pdf");
+    app.get(format!("/billing/{}/pdf", invoice.id))
+        .await
+        .assert_forbidden();
+    app.get(format!("/invoices/{}/download", invoice.id))
+        .await
+        .assert_not_found();
+
+    // No route of the package's, and the application's own to its handler, signed as before...
+    let own = cluster_with(1, |builder, _| {
+        builder
+            .with_env("INVOICES_DOWNLOAD_ROUTE", "false")
+            .with_routing(|routing, _| {
+                routing.routes(|route| {
+                    route
+                        .get("/account/invoices/{invoice}", laravel_invoices::download)
+                        .middleware(ValidateSignature);
+                });
+            })
+    })
+    .await;
+    own.travel_to("2026-12-11T09:30:00Z");
+    let invoice = own.on(0, async || acme().issue().await.unwrap()).await;
+    let link = signed(&own, &invoice).await;
+    assert!(
+        link.contains(&format!("/account/invoices/{}?", invoice.id)),
+        "{link}"
+    );
+    let app = own.app();
+    app.get(&link)
+        .await
+        .assert_ok()
+        .assert_download("INV-2026-00001.pdf");
+    app.get(format!("/invoices/{}/download", invoice.id))
+        .await
+        .assert_not_found();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

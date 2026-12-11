@@ -66,17 +66,28 @@ impl Invoice {
         Ok(invoice)
     }
 
-    /// Cancel an issued invoice that's unpaid and has no credit notes: it becomes `void`, keeps
-    /// its number, so the series has no gap, and [`InvoiceVoided`] is dispatched. Where the law
-    /// says an issued invoice is only ever corrected by a credit note, [`credit`](Self::credit)
-    /// it instead.
+    /// Cancel an issued invoice that's unpaid and has no credit notes, when `INVOICES_ALLOW_VOID`
+    /// is `true`: it becomes `void`, keeps its number, so the series has no gap, and
+    /// [`InvoiceVoided`] is dispatched.
+    ///
+    /// Voiding is off by default, as some countries, France and Germany for example, correct an
+    /// issued invoice only with a credit note: [`credit`](Self::credit) it instead. While it's
+    /// off, `void()` fails with [`Error::Transition`], which says so.
     ///
     /// ```no_run
     /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-    /// let invoice = invoice.void().await?;
+    /// let invoice = invoice.void().await?;     // with INVOICES_ALLOW_VOID=true
     /// # Ok(()) }
     /// ```
     pub async fn void(&self) -> laravel::Result<Self> {
+        if !InvoicesConfig::current().allow_void {
+            return Err(self
+                .refuse(
+                    "voided",
+                    "voiding is off, so issue a credit note with invoice.credit() instead, as some countries, France and Germany for example, require. Where the law lets you void an invoice, set INVOICES_ALLOW_VOID=true",
+                )
+                .into());
+        }
         let moved = Self::query()
             .filter(
                 Self::id.eq(self.id)

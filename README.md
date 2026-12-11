@@ -23,7 +23,7 @@ invoice.total;                                                 // 4,341.60 EUR: 
 let draft = Invoice::make().buyer(&user).line(Line::new("Design", Money::of("800.00", "EUR")?)).save().await?;
 // a draft changes; an issued invoice never does: update!(invoice { .. }) is Err(Error::Issued)
 
-invoice.mark_paid().await?;                                    // or void() while unpaid: InvoicePaid, InvoiceVoided
+invoice.mark_paid().await?;                                    // InvoicePaid; void() only with INVOICES_ALLOW_VOID
 let credit_note = invoice.credit().quantity(1, 1).await?;      // CN-2026-00001, its share of line 1: InvoiceCredited
 
 let html = invoice.html().await?;                              // the invoices::invoice view, yours to override
@@ -198,7 +198,7 @@ let refused = update!(invoice { notes: "Changed" }).await;                  // E
 ```
 
 A draft, and its lines, can change or be deleted. Once issued, a write to the invoice or a line
-of it fails with `Error::Issued`, which says to credit or void it instead; the model's hooks
+of it fails with `Error::Issued`, which says to credit it instead; the model's hooks
 refuse it, so every `update!`, `delete` and line `create` is covered. Bulk query updates skip
 model hooks, as they do for any model: leave the invoice tables to the package.
 
@@ -232,12 +232,19 @@ servers](#run-on-many-servers).
 let paid = invoice.mark_paid().await?;     // issued to paid: InvoicePaid
 # Ok(()) }
 # async fn void(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-let void = invoice.void().await?;          // issued, unpaid and uncredited, to void: InvoiceVoided
+let void = invoice.void().await?;          // with INVOICES_ALLOW_VOID=true: unpaid, uncredited, to void
 # Ok(()) }
 ```
 
-A void invoice keeps its number, so the series has no gap. Where the law says an issued invoice
-is only ever corrected by a credit note, credit it instead.
+Voiding is off by default. Some countries, France and Germany for example, correct an issued
+invoice only with a credit note, so `void()` fails with `Error::Transition`, which says to
+[credit it](#credit-notes) instead. Where the law lets you void an unpaid invoice, turn it on:
+
+```ini
+INVOICES_ALLOW_VOID=true                        # or allow_void in InvoicesConfig
+```
+
+A void invoice keeps its number, so the series has no gap, and `InvoiceVoided` is dispatched.
 
 ## Credit notes
 
@@ -296,6 +303,28 @@ let link = url::temporary_signed_route(laravel_invoices::download, 7.days(), &in
 # Ok(()) }
 ```
 
+Move the route if `/invoices` is yours, or turn it off:
+
+```ini
+INVOICES_DOWNLOAD_PATH="/billing/{invoice}/pdf"  # by default /invoices/{invoice}/download
+INVOICES_DOWNLOAD_ROUTE=false                    # or no route: register your own
+```
+
+With it off, route the package's handler where you like, behind `ValidateSignature`, and the
+same signed links lead there:
+
+```rust,no_run
+# #[cfg(feature = "pdf")] {
+use laravel::http::middleware::ValidateSignature;
+
+let app = laravel::Application::configure().with_routing(|routing, _| {
+    routing.web(|route| {
+        route.get("/account/invoices/{invoice}", laravel_invoices::download).middleware(ValidateSignature);
+    });
+});
+# let _ = app; }
+```
+
 `InvoiceMail` attaches the kept PDF from its disk when it's sent, so a queued email carries only
 its path; its body is the `invoices::mail` view:
 
@@ -338,8 +367,8 @@ pub async fn record_revenue(event: Event<InvoiceIssued>) -> laravel::Result<()> 
 ## Invoice ticketing orders
 
 With the `ticketing` feature, a paid [laravel-ticketing](https://github.com/riseno/laravel-ticketing)
-order becomes an invoice line for line, its refunds credit notes, both to the cent of what was
-charged and given back:
+0.2 order becomes an invoice line for line, its refunds credit notes, both to the cent of what
+was charged and given back:
 
 ```rust,no_run
 # #[cfg(feature = "ticketing")]
@@ -354,9 +383,11 @@ let credit_note = invoice.credit_refund(&refund).await?;                       /
 Each ticket or seat line, or each ticket line of a bundle, becomes an invoice line with its
 promo discount and its taxes as checkout worked them out, and each fee the buyer paid a line
 with its taxes; nothing is priced again. A refund's tax is shared over the lines' taxes, its
-fees over the refundable fees, and the rest over the tickets, so the credit note comes to the
-refund's `amount` and `tax` exactly. Call them from listeners of laravel-ticketing's
-`OrderPaid` and `RefundIssued` to invoice every order.
+fees over the fees, and the rest over the tickets, so the credit note comes to the refund's
+`amount` and `tax` exactly. A refund of tickets leaves out the fees that aren't refundable, and
+money given back once every ticket went back, as `order.refund().amount(..)` may, is of the
+fees those refunds kept. Call them from listeners of laravel-ticketing's `OrderPaid` and
+`RefundIssued` to invoice every order.
 
 ## Run on many servers
 
@@ -414,7 +445,8 @@ and exemption reasons on taxes, UN/ECE unit codes, and the seller's legal regist
 - Taxes on taxes (Quebec's), and discounts or charges on the whole invoice rather than a line.
 - Translated labels in the templates (override the views), and other fonts in the PDF than
   Typst's own.
-- Quotes and pro formas: a draft is a quote until it's issued.
+- Quotes and pro formas, laravel-ticketing's quotes among them: a draft is a quote until it's
+  issued.
 - Bulk query updates of `invoices` skip model hooks, so they could change an issued invoice; the
   package never makes one.
 - The PDF is kept after the commit, in memory: a crash in between leaves it to be rendered on

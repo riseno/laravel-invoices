@@ -492,8 +492,52 @@ async fn an_issue_that_rolls_back_gives_its_number_back() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_issued_invoice_is_paid_or_voided_once() {
+async fn void_is_refused_unless_the_settings_allow_it() {
     let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let events = event::fake();
+            let invoice = consulting(&user("Taylor").await).await;
+            let refused = invoice.void().await.unwrap_err();
+            assert!(matches!(error(&refused), Error::Transition { .. }));
+            let message = refused.to_string();
+            for says in [
+                "INV-2026-00001 can't be voided: voiding is off",
+                "issue a credit note with invoice.credit() instead",
+                "France and Germany",
+                "set INVOICES_ALLOW_VOID=true",
+            ] {
+                assert!(message.contains(says), "{message}");
+            }
+            let invoice = Invoice::find_or_fail(invoice.id).await.unwrap();
+            assert_eq!(
+                (invoice.status, invoice.voided_at),
+                (InvoiceStatus::Issued, None)
+            );
+            events.assert_not_dispatched::<InvoiceVoided>();
+        })
+        .await;
+
+    // The setting in code, as the environment's INVOICES_ALLOW_VOID=true sets it below...
+    let allowed = common::cluster_with(1, |builder, _| {
+        builder.with_config(|config, _| config.section_mut::<InvoicesConfig>().allow_void = true)
+    })
+    .await;
+    allowed
+        .on(0, async || {
+            let invoice = consulting(&user("Taylor").await).await;
+            assert_eq!(invoice.void().await.unwrap().status, InvoiceStatus::Void);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_issued_invoice_is_paid_or_voided_once() {
+    let cluster = common::cluster_with(1, |builder, _| {
+        builder.with_env("INVOICES_ALLOW_VOID", "true")
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
     cluster
         .on(0, async || {
             let events = event::fake();
@@ -750,6 +794,11 @@ async fn settings_that_could_repeat_a_number_stop_the_application_and_name_the_s
             "give a rounding mode such as `half_up`",
         ),
         ("INVOICES_TIMEZONE", "Europe/Paree", "give an IANA timezone"),
+        (
+            "INVOICES_DOWNLOAD_PATH",
+            "/invoices/download",
+            "give a path with {invoice} in it",
+        ),
     ] {
         let refused = configure("sqlite::memory:", &std::env::temp_dir())
             .with_env(setting, value)

@@ -61,7 +61,7 @@ make it with `Invoice::make()`.
 | `add_line(Line)` | `InvoiceLine` | A draft's only; prices the draft again |
 | `issue()` | `Invoice` | A draft: numbered, priced, issued, `InvoiceIssued`; its PDF kept after the commit |
 | `mark_paid()` | `Invoice` | Issued to paid, `InvoicePaid` |
-| `void()` | `Invoice` | An issued, unpaid, uncredited invoice to void, `InvoiceVoided` |
+| `void()` | `Invoice` | With `INVOICES_ALLOW_VOID=true`: an issued, unpaid, uncredited invoice to void, `InvoiceVoided` |
 | `credit()` | `CreditNote` | See [Credit notes](#credit-notes) |
 | `credited_invoice()` | `Option<Invoice>` | For a credit note |
 | `credit_notes()` | query of `Invoice` | Its credit notes, oldest first |
@@ -186,13 +186,13 @@ keeps the PDF first if it isn't; subject `Invoice INV-2026-00001 from {seller}`.
 
 ## laravel-ticketing
 
-Feature `ticketing`, on laravel-ticketing's main branch (`d9ae384`) until 0.2 is on crates.io.
+Feature `ticketing`, on laravel-ticketing 0.2.
 
 | Item | |
 | --- | --- |
 | `Invoice::for_order(&order)` | A `PendingInvoice` of a paid, refunding or refunded order: each ticket or seat line (a bundle's ticket lines, as `Bundle: Ticket type`) with its discount and taxes, each fee the buyer paid with its taxes, all `fixed`; refused for an unpaid order, one whose lines don't add up to its total, and one invoiced already |
 | `Invoice::of_order(&order)` | `Option<Invoice>`: the invoice made for it |
-| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the refundable lines' taxes, the fees over the refundable fees, the rest over the tickets, by largest remainder; tickets as how many went back, fees and money alone as one of their share |
+| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the lines' taxes, the fees over the fees, the rest over the tickets, by largest remainder, of the lines the refund is of: for tickets, all but the fees that aren't refundable; for money alone, every line, or once every ticket went back before it, the fees those kept; a part none of those lines can take, over every line of its kind. Tickets as how many went back, fees and money alone as one of their share |
 
 ## Events
 
@@ -217,7 +217,8 @@ database, so they see what any instance committed.
 `invoices` view namespace, the series, and with `pdf` the route and the command. Booting fails
 with `Error::Config` naming the setting for a pattern that could repeat a number, an
 `INVOICES_RESET`, `INVOICES_TAX_ROUNDING`, `INVOICES_ROUNDING` or `INVOICES_TIMEZONE` that isn't
-one, and `INVOICES_DUE_DAYS` outside 0 to 3650.
+one, `INVOICES_DUE_DAYS` outside 0 to 3650, and an `INVOICES_DOWNLOAD_PATH` without
+`{invoice}` while the route is on.
 
 | Variable | Default | `InvoicesConfig` field |
 | --- | --- | --- |
@@ -230,14 +231,17 @@ one, and `INVOICES_DUE_DAYS` outside 0 to 3650.
 | `INVOICES_TAX_ROUNDING` | `total` | `tax_rounding` |
 | `INVOICES_ROUNDING` | `half_up` | `rounding` |
 | `INVOICES_DUE_DAYS` | `30` | `due_days` |
+| `INVOICES_ALLOW_VOID` | `false` | `allow_void`: whether `void()` may cancel an unpaid invoice |
 | `INVOICES_TIMEZONE` | `UTC` | `timezone` |
 | `INVOICES_LOCALE` | `en` | `locale` |
 | `INVOICES_DISK` | the default disk | `disk` |
 | `INVOICES_PATH` | `invoices` | `path` |
+| `INVOICES_DOWNLOAD_PATH` | `/invoices/{invoice}/download` | `download_path` |
+| `INVOICES_DOWNLOAD_ROUTE` | `true` | `download_route`: `false` registers no route |
 
 | Route (feature `pdf`) | |
 | --- | --- |
-| `GET /invoices/{invoice}/download` | `laravel_invoices::download`: the PDF, behind `ValidateSignature` (403 without a valid, unexpired signature) |
+| `GET /invoices/{invoice}/download`, or `INVOICES_DOWNLOAD_PATH` | `laravel_invoices::download`: the PDF, behind `ValidateSignature` (403 without a valid, unexpired signature); none with `INVOICES_DOWNLOAD_ROUTE=false`, for an application to route the handler itself |
 
 | Command (feature `pdf`) | |
 | --- | --- |
@@ -250,7 +254,7 @@ one, and `INVOICES_DUE_DAYS` outside 0 to 3650.
 | Variant | Status | When |
 | --- | --- | --- |
 | `Issued { invoice }` | 409 | A change to an issued invoice or a line of it |
-| `Transition { invoice, action, message }` | 409 | A step it can't take from where it is: issued twice, paid twice, voided when paid, credited when void |
+| `Transition { invoice, action, message }` | 409 | A step it can't take from where it is: issued twice, paid twice, voided when paid or while `INVOICES_ALLOW_VOID` is off, credited when void |
 | `Incomplete { invoice, message }` | 422 | Issued without lines, a buyer or a seller; saved without a line or a currency; an unpaid order |
 | `InvalidLine { line, message }` | 422 | A quantity, percent, discount or currency an invoice can't take |
 | `OverCredit { invoice, message }` | 422 | More than is left of the invoice or a line, or a line it doesn't have |

@@ -11,7 +11,8 @@ laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers invoices: the `invoices`, `invoice_lines` and `invoice_counters` migrations, the
 /// `invoices::` views, the series documents are numbered in, and with the `pdf` feature the
-/// signed download route and the `invoices:pdf` command. Booting fails, with an error that names
+/// signed download route, at `INVOICES_DOWNLOAD_PATH` unless `INVOICES_DOWNLOAD_ROUTE=false`,
+/// and the `invoices:pdf` command. Booting fails, with an error that names
 /// the setting, for a number pattern that could repeat a number and for settings that aren't
 /// one of their values.
 ///
@@ -65,16 +66,18 @@ impl ServiceProvider for InvoicesServiceProvider {
         app.migrations().add(migrations());
         app.views()
             .namespace("invoices", laravel::embed!("resources/views"));
-        let numbering = Numbering::new(app.config().section::<InvoicesConfig>(), &self.series);
-        app.instance(numbering);
+        let config = app.config().section::<InvoicesConfig>().clone();
+        app.instance(Numbering::new(&config, &self.series));
         #[cfg(feature = "pdf")]
         {
             app.commands().add::<crate::PdfCommand>();
-            app.routing().routes(|route| {
-                route
-                    .get("/invoices/{invoice}/download", crate::download)
-                    .middleware(laravel::http::middleware::ValidateSignature);
-            });
+            if config.download_route {
+                app.routing().routes(move |route| {
+                    route
+                        .get(&config.download_path, crate::download)
+                        .middleware(laravel::http::middleware::ValidateSignature);
+                });
+            }
         }
     }
 

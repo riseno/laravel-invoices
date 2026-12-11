@@ -122,7 +122,9 @@ impl Invoice {
     /// A credit note for a laravel-ticketing refund of the order this invoice was made for: it
     /// gives back exactly the refund's `amount`, with its `tax`, shared over the invoice's
     /// lines as the refund's tickets, fees and taxes were: the refund's tax over the lines'
-    /// taxes, its fees over the refundable fees, and the rest over the tickets.
+    /// taxes, its fees over the fees, and the rest over the tickets. A refund of tickets leaves
+    /// out the fees that aren't refundable; money alone, such as `order.refund().amount(..)`,
+    /// is of every line, or once every ticket went back before it, of the fees those kept.
     ///
     /// ```no_run
     /// use laravel_ticketing::Order;
@@ -150,10 +152,23 @@ impl Invoice {
         let order = Order::find_or_fail(refund.order_id).await?;
         let mapped = map(&order).await?;
         let tickets = refund.tickets().get().await?;
+        // Tickets go back with their share of every line but the fees kept from refunds of
+        // tickets; money alone, from what's left of every line, which once every ticket went
+        // back before it is those kept fees...
+        let money = tickets.is_empty();
+        let all_back = money && {
+            let all = order.tickets().get().await?;
+            !all.is_empty()
+                && (all.iter()).all(|ticket| ticket.refund_id.is_some_and(|id| id < refund.id))
+        };
+        let of = |line: &Mapped| match line.fee {
+            Some(false) => money,
+            _ => !all_back,
+        };
         let mut credit = self
             .credit()
             .notes(format!("Refund of order {}: {}", order.id, refund.reason));
-        for (line, fixed) in shares(&mapped, refund, &tickets)? {
+        for (line, fixed) in shares(&mapped, of, refund, &tickets)? {
             credit = credit.fixed_line(line, fixed);
         }
         credit.await
@@ -199,10 +214,7 @@ async fn map(order: &Order) -> laravel::Result<Vec<Mapped>> {
         let taxes = under(line, LineKind::Tax);
         let mut invoice_line = Line::new(description, line.unit_price).quantity(line.quantity);
         for tax in &taxes {
-            let mut rate = Tax::new(
-                tax.description.clone(),
-                tax.percent.clone().unwrap_or_else(|| "0".to_owned()),
-            );
+            let mut rate = Tax::new(tax.description.clone(), tax.percent.to_string());
             rate.inclusive = tax.inclusive;
             invoice_line = invoice_line.tax(rate);
         }
@@ -225,60 +237,61 @@ async fn map(order: &Order) -> laravel::Result<Vec<Mapped>> {
     Ok(mapped)
 }
 
-/// The credit note's lines for `refund`: its tax shared over the taxes of the lines a refund
-/// gives back of, its fees over the refundable fees, and what's left over the tickets, each by
-/// largest remainder, so they come to the refund exactly.
+/// The credit note's lines for `refund`, of the lines it's `of`: its tax shared over their
+/// taxes, its fees over their fees, and what's left over their tickets, each by largest
+/// remainder, so they come to the refund exactly. A part none of whose lines it's of, as
+/// ticketing's totals of what's left can give after money alone, is shared over every line of
+/// its kind.
 fn shares(
     mapped: &[Mapped],
+    of: impl Fn(&Mapped) -> bool,
     refund: &Refund,
     tickets: &[Ticket],
 ) -> Result<Vec<(Line, Fixed)>, Error> {
-    let refundable: Vec<&Mapped> = mapped
-        .iter()
-        .filter(|line| line.fee != Some(false))
-        .collect();
+    let over = |kind: fn(&Mapped) -> bool| -> Vec<usize> {
+        let all: Vec<usize> = (0..mapped.len()).filter(|&at| kind(&mapped[at])).collect();
+        let picked: Vec<usize> = (all.iter().copied())
+            .filter(|&at| of(&mapped[at]))
+            .collect();
+        if picked.is_empty() { all } else { picked }
+    };
     let weight = |money: &Money| money.amount.unsigned_abs();
-    let taxes: Vec<(usize, usize)> = refundable
-        .iter()
-        .enumerate()
-        .flat_map(|(at, line)| (0..line.fixed.taxes.len()).map(move |index| (at, index)))
+    let taxes: Vec<(usize, usize)> = over(|line| !line.fixed.taxes.is_empty())
+        .into_iter()
+        .flat_map(|at| (0..mapped[at].fixed.taxes.len()).map(move |index| (at, index)))
         .collect();
     let tax_shares = share(
         refund.tax,
         &taxes
             .iter()
-            .map(|&(at, index)| weight(&refundable[at].fixed.taxes[index]))
+            .map(|&(at, index)| weight(&mapped[at].fixed.taxes[index]))
             .collect::<Vec<_>>(),
     )?;
-    let fees: Vec<usize> = (0..refundable.len())
-        .filter(|&at| refundable[at].fee.is_some())
-        .collect();
+    let fees = over(|line| line.fee.is_some());
     let fee_shares = share(
         refund.fees,
         &fees
             .iter()
-            .map(|&at| weight(&refundable[at].fixed.amount))
+            .map(|&at| weight(&mapped[at].fixed.amount))
             .collect::<Vec<_>>(),
     )?;
     let mut added = Money::zero(refund.amount.currency)?;
     for (&(at, index), amount) in taxes.iter().zip(&tax_shares) {
-        if !refundable[at].line.taxes[index].inclusive {
+        if !mapped[at].line.taxes[index].inclusive {
             added = added.add(*amount)?;
         }
     }
     let rest = refund.amount.subtract(refund.fees)?.subtract(added)?;
-    let sold: Vec<usize> = (0..refundable.len())
-        .filter(|&at| refundable[at].fee.is_none())
-        .collect();
+    let sold = over(|line| line.fee.is_none());
     let sold_shares = share(
         rest,
         &sold
             .iter()
-            .map(|&at| weight(&refundable[at].fixed.amount))
+            .map(|&at| weight(&mapped[at].fixed.amount))
             .collect::<Vec<_>>(),
     )?;
 
-    let mut amounts = vec![Money::zero(refund.amount.currency)?; refundable.len()];
+    let mut amounts = vec![Money::zero(refund.amount.currency)?; mapped.len()];
     for (&at, amount) in fees
         .iter()
         .zip(fee_shares)
@@ -287,11 +300,11 @@ fn shares(
         amounts[at] = amount;
     }
     let mut lines = Vec::new();
-    for (at, line) in refundable.iter().enumerate() {
+    for (at, line) in mapped.iter().enumerate() {
         let line_taxes: Vec<Money> = taxes
             .iter()
             .zip(&tax_shares)
-            .filter(|((of, _), _)| *of == at)
+            .filter(|((on, _), _)| *on == at)
             .map(|(_, amount)| *amount)
             .collect();
         if amounts[at].is_zero() && line_taxes.iter().all(|tax| tax.is_zero()) {

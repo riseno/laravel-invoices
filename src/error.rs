@@ -21,7 +21,7 @@ use laravel::errors::Status;
 pub enum Error {
     /// An issued invoice or credit note was to be changed or deleted, or a line added to it.
     #[error(
-        "{invoice} is issued, and an issued invoice never changes: correct it with invoice.credit(), or while it's unpaid void it with invoice.void()."
+        "{invoice} is issued, and an issued invoice never changes: correct it with invoice.credit(), or, with INVOICES_ALLOW_VOID=true, void it with invoice.void() while it's unpaid."
     )]
     #[status(409)]
     Issued { invoice: String },
