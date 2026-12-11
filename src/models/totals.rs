@@ -32,6 +32,15 @@ pub enum TaxRounding {
     Total,
 }
 
+impl std::str::FromStr for TaxRounding {
+    type Err = &'static str;
+
+    /// `total` or `line`, as `INVOICES_TAX_ROUNDING` gives it.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        crate::config::named(text).ok_or("give `total` or `line`")
+    }
+}
+
 /// One rate's tax on an invoice: what it's on (`base`, the net of the lines it's on) and what it
 /// comes to. An invoice keeps one for each rate, in the order its lines first name them.
 ///

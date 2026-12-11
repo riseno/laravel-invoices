@@ -2596,6 +2596,7 @@ dependencies = [
 name = "laravel-invoices"
 version = "0.1.0"
 dependencies = [
+ "icu_locale",
  "laravel-currency",
  "laravel-organization",
  "laravel-rust",

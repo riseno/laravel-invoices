@@ -270,12 +270,13 @@ impl Line {
         let quantity = self.quantity_number()?.normalized();
         if self.unit_price.is_negative() {
             return Err(self.invalid(format!(
-                "has a price of {}: give a line that takes off a negative quantity instead, such as .quantity(-1)",
+                "has a price of {}: a price is never below zero, so give a line that takes off a negative quantity instead, such as -1",
                 self.unit_price
             )));
         }
         let discount = self.discount_amount(Rounding::HalfUp)?;
-        let past = self.discount.is_some()
+        // A discount of nothing is none, as a line read back from an invoice has...
+        let past = self.discount.is_some_and(|discount| !discount.is_zero())
             && (self.unit_price.exact().multiply(quantity))
                 .subtract(discount)
                 .round(Rounding::Floor)?
@@ -395,9 +396,7 @@ impl LineTax {
 ///
 /// ```no_run
 /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-/// use laravel_invoices::InvoiceLine;
-///
-/// for (number, line) in invoice.lines().order_by(InvoiceLine::id).get().await?.iter().enumerate() {
+/// for (number, line) in invoice.lines().get().await?.iter().enumerate() {
 ///     println!("{}. {} × {} at {}: {}", number + 1, line.quantity, line.description, line.unit_price, line.net);
 /// }
 /// # Ok(()) }

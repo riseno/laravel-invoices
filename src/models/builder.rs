@@ -47,6 +47,8 @@ pub struct PendingInvoice {
     payment_terms: Option<String>,
     credited_invoice: Option<i64>,
     source: Option<(String, i64)>,
+    /// Why a seller given to it can't sell, returned when it's saved or issued.
+    refused: Option<Error>,
 }
 
 impl PendingInvoice {
@@ -68,7 +70,9 @@ impl PendingInvoice {
     }
 
     /// Who sells, in place of `INVOICES_SELLER_*`: a [`Party`], or with the `organization`
-    /// feature an organization, whose invoices are numbered apart.
+    /// feature an organization, whose invoices are numbered apart. An organization whose
+    /// settings can't be a seller's details fails [`save`](Self::save) and
+    /// [`issue`](Self::issue) with [`Error::Config`] naming the setting.
     ///
     /// ```no_run
     /// use laravel_invoices::{Invoice, Party};
@@ -76,10 +80,14 @@ impl PendingInvoice {
     /// let invoice = Invoice::make().seller(Party::new("Studio Nord GmbH").tax_id("DE123456789"));
     /// ```
     pub fn seller(mut self, seller: impl IntoSeller) -> Self {
-        let (party, organization) = seller.into_seller();
-        self.seller = Some(party);
-        if organization.is_some() {
-            self.organization = organization;
+        match seller.into_seller() {
+            Ok((party, organization)) => {
+                self.seller = Some(party);
+                if organization.is_some() {
+                    self.organization = organization;
+                }
+            }
+            Err(error) => self.refused = Some(error),
         }
         self
     }
@@ -251,6 +259,8 @@ impl PendingInvoice {
     /// # Ok(()) }
     /// ```
     pub async fn issue(self) -> laravel::Result<Invoice> {
+        let series = self.series.as_deref().unwrap_or_else(|| self.kind.series());
+        crate::numbering::prepare(series, self.organization).await?;
         let invoice =
             db::transaction_with_attempts(crate::models::lifecycle::ATTEMPTS, async |_| {
                 let draft = self.clone().insert().await?;
@@ -263,6 +273,9 @@ impl PendingInvoice {
 
     /// Insert the draft and its lines.
     pub(crate) async fn insert(self) -> laravel::Result<Invoice> {
+        if let Some(refused) = self.refused {
+            return Err(refused.into());
+        }
         let config = InvoicesConfig::current();
         let currency = match (self.currency, self.lines.first()) {
             (Some(currency), _) => currency,
@@ -270,7 +283,8 @@ impl PendingInvoice {
             (None, None) => {
                 return Err(Error::Incomplete {
                     invoice: "A draft".into(),
-                    message: "give it a line, or a currency with .currency(..) to add lines later"
+                    message: "it has no lines and no currency".into(),
+                    hint: "give it a line, or a currency with .currency(..) to add lines later"
                         .into(),
                 }
                 .into());
@@ -303,11 +317,11 @@ impl PendingInvoice {
             .await
             .map_err(|error| match source {
                 // Another server made this record's document at the same moment...
-                Some((table, id)) if db::is_unique_violation(&error) => Error::Transition {
-                    invoice: format!("{table} {id}"),
-                    action: "given a second document",
-                    message: "another server made its document at the same time: use that one"
-                        .into(),
+                Some((table, id)) if db::is_unique_violation(&error) => Error::AlreadyIssued {
+                    invoice: format!(
+                        "The {} of {table} {id}",
+                        self.kind.to_string().to_lowercase()
+                    ),
                 }
                 .into(),
                 _ => error,
@@ -349,8 +363,8 @@ impl Invoice {
         &self,
         config: &InvoicesConfig,
     ) -> laravel::Result<(Vec<InvoiceLine>, Priced)> {
-        let lines = self.lines().order_by(InvoiceLine::id).get().await?;
-        let lines = derive(lines, config.rounding()?)?;
+        let lines = self.lines().get().await?;
+        let lines = derive(lines, config.rounding)?;
         let priced = price(self, &lines, config)?;
         Ok((lines, priced))
     }
@@ -375,7 +389,7 @@ pub(crate) async fn add(
     config: &InvoicesConfig,
 ) -> laravel::Result<InvoiceLine> {
     line.check()?;
-    let rounding = config.rounding()?;
+    let rounding = config.rounding;
     let amount = match &fixed {
         Some(fixed) => fixed.amount,
         None => line.amount(rounding)?,
@@ -450,8 +464,8 @@ pub(crate) fn price(
     totals::price(
         &to_price,
         invoice.currency(),
-        config.tax_rounding()?,
-        config.rounding()?,
+        config.tax_rounding,
+        config.rounding,
     )
 }
 

@@ -29,6 +29,8 @@ ticketing = ["dep:laravel-ticketing"]
 [dependencies]
 laravel = { package = "laravel-rust", version = "=0.3.0", default-features = false, features = ["database"] }
 laravel-currency = "0.1"
+# The INVOICES_LOCALE boot check, as laravel-currency checks CURRENCY_LOCALE.
+icu_locale = "2"
 laravel-organization = { version = "0.2", optional = true }
 laravel-ticketing = { version = "0.2", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }

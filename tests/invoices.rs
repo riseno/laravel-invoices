@@ -10,7 +10,7 @@ use laravel::time::civil::date;
 use laravel_invoices::prelude::*;
 use laravel_invoices::{
     InvoiceCredited, InvoiceIssued, InvoicePaid, InvoiceVoided, InvoicesConfig, Reset, Series,
-    testing,
+    TaxRounding, testing,
 };
 
 async fn one() -> Cluster {
@@ -54,12 +54,7 @@ async fn an_invoice_is_issued_with_its_number_its_totals_per_rate_and_its_dates(
             assert_eq!(invoice.buyer.name, "Taylor");
             assert_eq!(invoice.buyer.email, Some(taylor.email.clone()));
 
-            let lines = invoice
-                .lines()
-                .order_by(InvoiceLine::id)
-                .get()
-                .await
-                .unwrap();
+            let lines = invoice.lines().get().await.unwrap();
             assert_eq!(lines.len(), 2);
             assert_eq!(
                 (
@@ -205,7 +200,7 @@ async fn a_draft_changes_until_it_is_issued_and_then_never_again() {
             .await
             .unwrap_err();
             assert!(
-                matches!(error(&refused), Error::Transition { .. }),
+                matches!(error(&refused), Error::NotAllowed { .. }),
                 "{refused}"
             );
             let refused = Invoice::create()
@@ -223,7 +218,7 @@ async fn a_draft_changes_until_it_is_issued_and_then_never_again() {
                 refused
                     .unwrap_err()
                     .to_string()
-                    .contains("make a draft with Invoice::make()")
+                    .contains("make one with Invoice::make()")
             );
         })
         .await;
@@ -324,12 +319,7 @@ async fn a_draft_issued_on_two_servers_at_once_is_issued_once() {
         other => panic!("one issue should win: {other:?}"),
     };
     assert_eq!(issued.number.as_deref(), Some("INV-2026-00001"));
-    assert!(
-        refused
-            .to_string()
-            .contains("can't be issued: it's issued already"),
-        "{refused}"
-    );
+    assert!(refused.is_already_issued(), "{refused}");
     cluster
         .on(1, async || {
             let next = Invoice::make()
@@ -499,11 +489,11 @@ async fn void_is_refused_unless_the_settings_allow_it() {
             let events = event::fake();
             let invoice = consulting(&user("Taylor").await).await;
             let refused = invoice.void().await.unwrap_err();
-            assert!(matches!(error(&refused), Error::Transition { .. }));
+            assert!(matches!(error(&refused), Error::NotAllowed { .. }));
             let message = refused.to_string();
             for says in [
                 "INV-2026-00001 can't be voided: voiding is off",
-                "issue a credit note with invoice.credit() instead",
+                "issue one with invoice.credit() instead",
                 "France and Germany",
                 "set INVOICES_ALLOW_VOID=true",
             ] {
@@ -553,7 +543,7 @@ async fn an_issued_invoice_is_paid_or_voided_once() {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("can't be marked paid: it's paid already")
+                    .contains("INV-2026-00001 is paid already")
             );
             assert!(
                 paid.void()
@@ -576,7 +566,7 @@ async fn an_issued_invoice_is_paid_or_voided_once() {
                     .await
                     .unwrap_err()
                     .to_string()
-                    .contains("it's void already")
+                    .contains("can't be marked paid: it's void")
             );
             assert!(
                 void.credit()
@@ -610,11 +600,12 @@ async fn an_issued_invoice_is_paid_or_voided_once() {
             );
             assert!(matches!(
                 error(&draft.credit().await.unwrap_err()),
-                Error::Transition { .. }
+                Error::NotAllowed { .. }
             ));
 
             let credited = consulting(&taylor).await;
-            credited.credit().quantity(2, 1).await.unwrap();
+            let hosting = &credited.lines().get().await.unwrap()[1];
+            credited.credit().quantity(hosting, 1).await.unwrap();
             assert!(
                 credited
                     .void()
@@ -637,9 +628,10 @@ async fn a_credit_note_gives_back_all_or_part_of_an_invoice_and_never_more() {
             let invoice = consulting(&taylor).await;
 
             // One of the three hours: its share of the line, 1,200.00 and 240.00 of VAT...
+            let lines = invoice.lines().get().await.unwrap();
             let hour = invoice
                 .credit()
-                .quantity(1, 1)
+                .quantity(&lines[0], 1)
                 .notes("One hour too many")
                 .await
                 .unwrap();
@@ -662,17 +654,32 @@ async fn a_credit_note_gives_back_all_or_part_of_an_invoice_and_never_more() {
             // number...
             let refusal = |error: laravel::Error| error.to_string();
             assert!(
-                refusal(invoice.credit().quantity(1, 3).await.unwrap_err())
+                refusal(invoice.credit().quantity(&lines[0], 3).await.unwrap_err())
                     .contains("has 2 of `Consulting` left to credit, so it can't credit 3")
             );
+            let elsewhere = &consulting(&taylor).await.lines().get().await.unwrap()[0];
             assert!(
-                refusal(invoice.credit().quantity(3, 1).await.unwrap_err())
-                    .contains("it has no line 3")
+                refusal(invoice.credit().quantity(elsewhere, 1).await.unwrap_err())
+                    .contains("has no line `Consulting`: credit one of its own lines")
             );
             assert!(
-                refusal(invoice.credit().quantity(1, "x").await.unwrap_err())
+                refusal(invoice.credit().quantity(&lines[0], "x").await.unwrap_err())
                     .contains("give a number")
             );
+            for nothing in ["0", "-1"] {
+                assert!(
+                    refusal(
+                        invoice
+                            .credit()
+                            .quantity(&lines[0], nothing)
+                            .await
+                            .unwrap_err()
+                    )
+                    .contains(&format!(
+                        "can't credit {nothing} of `Consulting`: credit more than 0 of it"
+                    ))
+                );
+            }
             assert!(
                 refusal(
                     invoice
@@ -721,6 +728,7 @@ async fn a_credit_note_gives_back_all_or_part_of_an_invoice_and_never_more() {
                 (goodwill.number.as_deref(), goodwill.total),
                 (Some("CN-2026-00003"), eur("12.00"))
             );
+            assert_eq!(other.number.as_deref(), Some("INV-2026-00003"));
             assert!(
                 refusal(rest.credit().await.unwrap_err()).contains("a credit note isn't credited")
             );
@@ -742,8 +750,9 @@ async fn credits_of_a_line_in_parts_add_up_to_the_line_exactly() {
                 .unwrap();
             assert_eq!(invoice.total, eur("11.89"));
             let mut total = eur("0");
+            let widget = &invoice.lines().get().await.unwrap()[0];
             for _ in 0..3 {
-                let part = invoice.credit().quantity(1, 1).await.unwrap();
+                let part = invoice.credit().quantity(widget, 1).await.unwrap();
                 total = total.add(part.total).unwrap();
             }
             assert_eq!(total, invoice.total);
@@ -775,6 +784,31 @@ async fn line_rounding_and_inclusive_prices_follow_the_settings() {
             );
         })
         .await;
+
+    // The same settings in code, typed, as a typo there doesn't compile...
+    let typed = common::cluster_with(1, |builder, _| {
+        builder.with_config(|config, _| {
+            let invoices = config.section_mut::<InvoicesConfig>();
+            invoices.tax_rounding = TaxRounding::Line;
+            invoices.rounding = Rounding::Down;
+            invoices.reset = Reset::Never;
+            invoices.number = "INV-{number:5}".to_owned();
+        })
+    })
+    .await;
+    typed.travel_to("2026-12-11T09:30:00Z");
+    typed
+        .on(0, async || {
+            let books = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .lines((0..3).map(|_| Line::new("Book", eur("0.33")).tax(vat("20"))))
+                .issue()
+                .await
+                .unwrap();
+            assert_eq!(books.tax, eur("0.18"), "each line's 0.066 rounded down");
+            assert_eq!(books.number.as_deref(), Some("INV-00001"));
+        })
+        .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -799,13 +833,31 @@ async fn settings_that_could_repeat_a_number_stop_the_application_and_name_the_s
             "/invoices/download",
             "give a path with {invoice} in it",
         ),
+        (
+            "INVOICES_DISK",
+            "nowhere",
+            "is `nowhere`, which isn't a disk: give one of",
+        ),
+        (
+            "INVOICES_PATH",
+            "../../outside",
+            "give a directory inside the disk",
+        ),
+        ("INVOICES_LOCALE", "xx-not-a-locale", "isn't a locale"),
+        (
+            "INVOICES_SELLER_COUNTRY",
+            "Germany",
+            "give the country's ISO 3166 code",
+        ),
     ] {
-        let refused = configure("sqlite::memory:", &std::env::temp_dir())
+        // A value its type can't read stops it as the environment is read, the rest at boot...
+        let message = match configure("sqlite::memory:", &std::env::temp_dir())
             .with_env(setting, value)
-            .create()
-            .boot()
-            .await;
-        let message = refused.expect_err(setting).to_string();
+            .try_create()
+        {
+            Err(refused) => refused.to_string(),
+            Ok(app) => app.boot().await.expect_err(setting).to_string(),
+        };
         assert!(
             message.contains(setting) && message.contains(says),
             "{setting}: {message}"
@@ -814,7 +866,11 @@ async fn settings_that_could_repeat_a_number_stop_the_application_and_name_the_s
     let never = configure("sqlite::memory:", &std::env::temp_dir())
         .with_env("INVOICES_NUMBER", "INV-{number:5}")
         .with_env("INVOICES_CREDIT_NOTE_NUMBER", "CN-{number:5}")
-        .with_env("INVOICES_RESET", "never");
+        .with_env("INVOICES_RESET", "never")
+        .with_env("INVOICES_ROUNDING", "Half_Even")
+        .with_env("INVOICES_PATH", "/billing/pdfs/")
+        .with_env("INVOICES_LOCALE", "de_DE")
+        .with_env("INVOICES_SELLER_COUNTRY", "fr");
     never.create().boot().await.unwrap();
 }
 
@@ -938,7 +994,7 @@ async fn what_a_draft_row_says_of_credits_payments_and_its_pdf_never_reaches_its
                 .await
                 .unwrap_err();
             assert!(
-                matches!(error(&refused), Error::Transition { .. }),
+                matches!(error(&refused), Error::NotAllowed { .. }),
                 "{refused}"
             );
             let all = first.credit().await.unwrap();
@@ -1003,9 +1059,16 @@ async fn a_credit_note_names_a_line_once_and_never_comes_to_nothing_or_less() {
                 .issue()
                 .await
                 .unwrap();
+            let consulting = &invoice.lines().get().await.unwrap()[0];
             for twice in [
-                invoice.credit().quantity(1, 3).quantity(1, 3),
-                invoice.credit().quantity(1, 5).quantity(1, 5),
+                invoice
+                    .credit()
+                    .quantity(consulting, 3)
+                    .quantity(consulting, 3),
+                invoice
+                    .credit()
+                    .quantity(consulting, 5)
+                    .quantity(consulting, 5),
             ] {
                 let refused = twice.await.unwrap_err();
                 assert!(
@@ -1049,6 +1112,13 @@ async fn a_line_takes_no_discount_past_its_price_or_below_nothing_and_no_price_b
             "{refused:?}"
         );
     }
+    let negative = Line::new("Design", eur("-10.00")).check().unwrap_err();
+    assert!(
+        negative
+            .to_string()
+            .contains("give a line that takes off a negative quantity instead"),
+        "{negative}"
+    );
     Line::new("Deposit paid", eur("10.00"))
         .quantity(-1)
         .check()
@@ -1097,6 +1167,237 @@ async fn a_draft_due_days_no_calendar_holds_is_refused_not_a_panic() {
             let refused = draft.issue().await.unwrap_err();
             assert!(refused.to_string().contains("due"), "{refused}");
             testing::assert_nothing_issued().await;
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_readmes_deposit_paid_takes_off_the_invoice() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            // README, "Lines, discounts and taxes": a deposit already paid has a negative
+            // quantity, and no discount...
+            let deposit =
+                Line::new("Deposit paid", Money::of("500.00", "EUR").unwrap()).quantity(-1);
+            deposit.check().unwrap();
+            let draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Design", Money::of("800.00", "EUR").unwrap()))
+                .line(deposit.clone())
+                .save()
+                .await
+                .unwrap();
+            assert_eq!(draft.total, eur("300.00"));
+            let invoice = draft.issue().await.unwrap();
+            assert_eq!(
+                (invoice.number.as_deref(), invoice.total),
+                (Some("INV-2026-00001"), eur("300.00"))
+            );
+
+            // ...with its tax taken off too, issued at once...
+            let taxed = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Design", eur("800.00")).tax(vat("20")))
+                .line(deposit.tax(vat("20")))
+                .issue()
+                .await
+                .unwrap();
+            assert_eq!(
+                (taxed.subtotal, taxed.tax, taxed.total),
+                (eur("300.00"), eur("60.00"), eur("360.00"))
+            );
+            let lines = taxed.lines().get().await.unwrap();
+            assert_eq!(
+                (lines[1].discount, lines[1].total),
+                (eur("0.00"), eur("-600.00"))
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_step_done_already_is_told_apart_from_one_not_allowed() {
+    let cluster = common::cluster_with(1, |builder, _| {
+        builder.with_env("INVOICES_ALLOW_VOID", "true")
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let draft = Invoice::make()
+                .buyer(&taylor)
+                .line(Line::new("Design", eur("1.00")))
+                .save()
+                .await
+                .unwrap();
+            let invoice = draft.issue().await.unwrap();
+
+            // Done already: nothing changed, so a listener or a webhook delivered twice takes it
+            // as done...
+            let again = draft.issue().await.unwrap_err();
+            assert_eq!(
+                error(&again),
+                Error::AlreadyIssued {
+                    invoice: "INV-2026-00001".into()
+                }
+            );
+            assert!(again.is_already_issued() && !again.is_not_allowed());
+            let paid = invoice.mark_paid().await.unwrap();
+            assert!(paid.mark_paid().await.unwrap_err().is_already_paid());
+            let void = consulting(&taylor).await.void().await.unwrap();
+            assert!(void.void().await.unwrap_err().is_already_voided());
+
+            // ...not allowed: a refusal, which such a listener passes on...
+            let other = Invoice::make()
+                .buyer(&taylor)
+                .line(Line::new("Design", eur("1.00")))
+                .save()
+                .await
+                .unwrap();
+            for refused in [
+                paid.void().await.unwrap_err(),
+                void.mark_paid().await.unwrap_err(),
+                void.credit().await.unwrap_err(),
+                other.mark_paid().await.unwrap_err(),
+            ] {
+                assert!(refused.is_not_allowed(), "{refused}");
+                assert!(
+                    !refused.is_already_issued()
+                        && !refused.is_already_paid()
+                        && !refused.is_already_voided()
+                );
+            }
+        })
+        .await;
+}
+
+/// `POST /invoices/{invoice}/pay` and `/credit`, as an application's JSON API routes them.
+async fn pay(invoice: Invoice) -> laravel::Result<laravel::http::Json<Invoice>> {
+    Ok(laravel::http::Json(invoice.mark_paid().await?))
+}
+
+async fn credit_all(invoice: Invoice) -> laravel::Result<laravel::http::Json<Invoice>> {
+    Ok(laravel::http::Json(invoice.credit().await?))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_json_client_gets_a_code_a_plain_message_and_the_fields() {
+    use laravel::testing::prelude::*;
+
+    let cluster = common::cluster_with(1, |builder, _| {
+        builder.with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.post("/invoices/{invoice}/pay", pay);
+                route.post("/invoices/{invoice}/credit", credit_all);
+            });
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    let invoice = cluster
+        .on(0, async || consulting(&user("Taylor").await).await)
+        .await;
+    let app = cluster.app();
+    let at = |step: &str| format!("/invoices/{}/{step}", invoice.id);
+    app.post(at("pay"))
+        .json(serde_json::json!({}))
+        .await
+        .assert_ok();
+
+    let again = app.post(at("pay")).json(serde_json::json!({})).await;
+    again.assert_status(409).assert_json(serde_json::json!({
+        "message": "INV-2026-00001 is paid already.",
+        "error": "already_paid",
+        "invoice": "INV-2026-00001",
+    }));
+    app.post(at("credit"))
+        .json(serde_json::json!({}))
+        .await
+        .assert_ok();
+    let over = app.post(at("credit")).json(serde_json::json!({})).await;
+    over.assert_status(422)
+        .assert_json_path("error", "over_credit")
+        .assert_json_path("invoice", "INV-2026-00001")
+        .assert_json_path(
+            "message",
+            "INV-2026-00001 has nothing left to credit: its credit notes gave back all of it.",
+        );
+    assert!(!over.text().contains("invoice.credit()"), "{}", over.text());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_drafts_lines_come_back_in_the_order_they_were_added() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .lines(["Design", "Build", "Launch"].map(|name| Line::new(name, eur("1.00"))))
+                .save()
+                .await
+                .unwrap();
+            // A line changed since, which PostgreSQL then reads last without an order...
+            let mut design = InvoiceLine::query()
+                .filter(InvoiceLine::description.eq("Design"))
+                .first()
+                .await
+                .unwrap()
+                .unwrap();
+            update!(design { quantity: "2" }).await.unwrap();
+            let names: Vec<String> = (draft.lines().get().await.unwrap())
+                .into_iter()
+                .map(|line| line.description)
+                .collect();
+            assert_eq!(names, ["Design", "Build", "Launch"]);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_years_counter_is_made_before_the_first_issue_of_it_starts() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let counters = async || {
+                db::table("invoice_counters")
+                    .select(["series", "period", "number"])
+                    .get::<(String, String, i64)>()
+                    .await
+                    .unwrap()
+            };
+            // Inside an application's transaction, which may roll it back, the issue makes it...
+            let rolled_back = db::transaction(async |_| {
+                Invoice::make()
+                    .buyer(Party::new("Acme"))
+                    .line(Line::new("Design", eur("1.00")))
+                    .issue()
+                    .await?;
+                Err::<(), _>(laravel::Error::msg("the payment failed"))
+            })
+            .await;
+            assert!(rolled_back.is_err());
+            assert_eq!(counters().await, []);
+
+            // ...but on its own, before its transaction, in one of its own, so servers issuing the
+            // year's first number at once find it and take turns on it, even if this one fails...
+            let refused = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .currency(eur("0").currency)
+                .issue()
+                .await
+                .unwrap_err();
+            assert!(refused.is_incomplete(), "{refused}");
+            assert_eq!(
+                counters().await,
+                [("invoice".to_owned(), "2026".to_owned(), 0)]
+            );
+            let first = consulting(&user("Taylor").await).await;
+            assert_eq!(
+                (first.number.as_deref(), first.issue_date),
+                (Some("INV-2026-00001"), Some(date(2026, 12, 11)))
+            );
         })
         .await;
 }

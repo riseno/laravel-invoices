@@ -10,8 +10,7 @@ use crate::config::InvoicesConfig;
 use crate::models::builder::{derive, price, write};
 use crate::numbering::{self, Numbering};
 use crate::{
-    Error, Invoice, InvoiceIssued, InvoiceKind, InvoiceLine, InvoicePaid, InvoiceStatus,
-    InvoiceVoided,
+    Error, Invoice, InvoiceIssued, InvoiceKind, InvoicePaid, InvoiceStatus, InvoiceVoided,
 };
 
 /// How many times a transaction that met a deadlock is tried.
@@ -27,9 +26,13 @@ impl Invoice {
     /// inside this transaction, so servers issuing at once in one series take turns, and a
     /// transaction that rolls back gives its number back. Numbers have no gaps and no repeats.
     ///
-    /// It fails with [`Error::Incomplete`] for a draft without lines, a buyer or a seller, and
-    /// [`Error::Transition`] for one another server has issued, or a draft credit note, which
-    /// [`credit`](Self::credit) issues.
+    /// With the `pdf` feature its PDF is rendered first, before it takes a number, so an invoice
+    /// whose PDF can't be made, such as for a name no font has, is never issued: it fails with
+    /// [`Error::Render`] and stays a draft.
+    ///
+    /// It fails with [`Error::Incomplete`] for a draft without lines, a buyer or a seller,
+    /// [`Error::AlreadyIssued`] for one another server has issued, and [`Error::NotAllowed`] for
+    /// a draft credit note, which [`credit`](Self::credit) issues.
     ///
     /// ```no_run
     /// # async fn example(draft: laravel_invoices::Invoice) -> laravel::Result<()> {
@@ -39,6 +42,7 @@ impl Invoice {
     /// ```
     pub async fn issue(&self) -> laravel::Result<Self> {
         let id = self.id;
+        numbering::prepare(&self.series, self.organization_id).await?;
         let invoice = db::transaction_with_attempts(ATTEMPTS, async |_| {
             issue(id, InvoiceKind::Invoice).await
         })
@@ -77,7 +81,7 @@ impl Invoice {
     ///
     /// Voiding is off by default, as some countries, France and Germany for example, correct an
     /// issued invoice only with a credit note: [`credit`](Self::credit) it instead. While it's
-    /// off, `void()` fails with [`Error::Transition`], which says so.
+    /// off, `void()` fails with [`Error::NotAllowed`], which says so.
     ///
     /// ```no_run
     /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
@@ -89,7 +93,8 @@ impl Invoice {
             return Err(self
                 .refuse(
                     "voided",
-                    "voiding is off, so issue a credit note with invoice.credit() instead, as some countries, France and Germany for example, require. Where the law lets you void an invoice, set INVOICES_ALLOW_VOID=true",
+                    "voiding is off, so correct it with a credit note",
+                    "issue one with invoice.credit() instead, as some countries, France and Germany for example, require; where the law lets you void an invoice, set INVOICES_ALLOW_VOID=true",
                 )
                 .into());
         }
@@ -114,27 +119,37 @@ impl Invoice {
     }
 
     /// The invoice as it is after a step's conditional update, which moved `moved` rows: one,
-    /// or none when it wasn't in the status the step moves from, as [`Error::Transition`] says.
+    /// or none when it wasn't in the status the step moves from: done already, or not allowed.
     async fn moved(&self, moved: u64, action: &'static str) -> laravel::Result<Self> {
         let invoice = Self::find_or_fail(self.id).await?;
         if moved == 1 {
             return Ok(invoice);
         }
-        let message = match (invoice.status, invoice.kind) {
-            (InvoiceStatus::Draft, _) => "it's a draft: issue() it first, or delete it".to_owned(),
-            (InvoiceStatus::Paid, _) if action == "voided" => {
-                "it's paid: give the money back with invoice.credit() instead".to_owned()
-            }
-            (InvoiceStatus::Issued, InvoiceKind::CreditNote) => {
-                "a credit note stands once issued: issue an invoice for what it gave back too much"
-                    .to_owned()
-            }
-            (InvoiceStatus::Issued, _) if action == "voided" => {
-                "it has credit notes: credit what's left of it instead".to_owned()
-            }
-            (status, _) => format!("it's {status} already"),
-        };
-        Err(invoice.refuse(action, message).into())
+        let refuse = |message: &str, hint: &str| invoice.refuse(action, message, hint);
+        let voiding = action == "voided";
+        Err(match (invoice.status, invoice.kind) {
+            (InvoiceStatus::Paid, _) if !voiding => Error::AlreadyPaid {
+                invoice: invoice.name(),
+            },
+            (InvoiceStatus::Void, _) if voiding => Error::AlreadyVoided {
+                invoice: invoice.name(),
+            },
+            (InvoiceStatus::Draft, _) => refuse("it's a draft", "issue() it first, or delete it"),
+            (InvoiceStatus::Paid, _) => refuse(
+                "it's paid",
+                "give the money back with invoice.credit() instead",
+            ),
+            (InvoiceStatus::Issued, InvoiceKind::CreditNote) => refuse(
+                "a credit note stands once issued",
+                "issue an invoice for what it gave back too much",
+            ),
+            (InvoiceStatus::Issued, _) => refuse(
+                "it has credit notes",
+                "credit what's left of it with invoice.credit() instead",
+            ),
+            (status, _) => refuse(&format!("it's {status}"), ""),
+        }
+        .into())
     }
 }
 
@@ -151,51 +166,61 @@ pub(crate) async fn issue(id: i64, kind: InvoiceKind) -> laravel::Result<Invoice
         .await?;
     let invoice = Invoice::find_or_fail(id).await?;
     if moved == 0 {
-        return Err(invoice
-            .refuse("issued", format!("it's {} already", invoice.status))
-            .into());
+        return Err(Error::AlreadyIssued {
+            invoice: invoice.name(),
+        }
+        .into());
     }
     // A credit note counts against its invoice, which only invoice.credit() does...
     if invoice.kind != kind {
         return Err(invoice
             .refuse(
                 "issued",
-                "a credit note is issued by invoice.credit(), which counts it against its invoice",
+                "it's a credit note, which is issued with the invoice it corrects",
+                "invoice.credit() issues it, and counts it against its invoice",
             )
             .into());
     }
-    let incomplete = |message: &str| Error::Incomplete {
+    let incomplete = |message: &str, hint: &str| Error::Incomplete {
         invoice: format!("Draft {id}"),
         message: message.to_owned(),
+        hint: hint.to_owned(),
     };
-    let lines = invoice.lines().order_by(InvoiceLine::id).get().await?;
+    let lines = invoice.lines().get().await?;
     if lines.is_empty() {
-        return Err(
-            incomplete("it has no lines: add one with invoice.add_line(Line::new(..))").into(),
-        );
+        return Err(incomplete(
+            "it has no lines",
+            "add one with invoice.add_line(Line::new(..))",
+        )
+        .into());
     }
     if invoice.buyer.name.trim().is_empty() {
         return Err(incomplete(
-            "it has no buyer: give one with .buyer(&user) or .buyer(Party::new(..))",
+            "it has no buyer",
+            "give one with .buyer(&user) or .buyer(Party::new(..))",
         )
         .into());
     }
     if invoice.seller.name.trim().is_empty() {
         return Err(incomplete(
-            "it has no seller: set INVOICES_SELLER_NAME and the other INVOICES_SELLER_* settings, or give one with .seller(..)",
+            "it has no seller",
+            "set INVOICES_SELLER_NAME and the other INVOICES_SELLER_* settings, or give one with .seller(..)",
         )
         .into());
     }
 
     let config = InvoicesConfig::current();
-    let lines = derive(lines, config.rounding()?)?;
+    let lines = derive(lines, config.rounding)?;
     let priced = price(&invoice, &lines, &config)?;
     write(&invoice, &lines, &priced).await?;
 
-    // The number last, so the series' counter is held for as short a time as can be...
     let numbering = laravel::resolve::<Numbering>().await?;
     let series = numbering.get(&invoice.series)?;
     let today = now.with_time_zone(config.timezone()?).date();
+    // Its PDF before its number, so one that can't be made takes none...
+    #[cfg(feature = "pdf")]
+    crate::render::check(id, series.format(today, 0), today).await?;
+    // The number last, so the series' counter is held for as short a time as can be...
     let taken = numbering::take(&invoice.series, series, invoice.organization_id, today).await?;
     let due_date = match (invoice.due_date, invoice.kind) {
         (Some(date), _) => Some(date),
@@ -206,9 +231,10 @@ pub(crate) async fn issue(id: i64, kind: InvoiceKind) -> laravel::Result<Invoice
                 .ok()
                 .and_then(|days| taken.date.checked_add(i64::from(days).days()).ok());
             Some(due.ok_or_else(|| {
-                incomplete(&format!(
-                    "it's due {days} days after it's issued: give due_in(..) from 0 to 65535 days"
-                ))
+                incomplete(
+                    &format!("it's due {days} days after it's issued, past any calendar"),
+                    "give due_in(..) from 0 to 65535 days",
+                )
             })?)
         }
     };

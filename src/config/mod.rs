@@ -1,7 +1,10 @@
-use laravel::config::Section;
+use std::str::FromStr;
+
+use laravel::config::filesystems::Filesystems;
+use laravel::config::{Env, Section};
 use laravel_currency::Rounding;
 
-use crate::{Error, Party, TaxRounding};
+use crate::{Error, Party, Reset, TaxRounding};
 
 /// The package's settings, read from the environment. Change them in `with_config` with
 /// `config.section_mut::<InvoicesConfig>()`.
@@ -16,9 +19,9 @@ use crate::{Error, Party, TaxRounding};
 /// | `INVOICES_SELLER_EMAIL` | | Its billing address |
 /// | `INVOICES_NUMBER` | `INV-{year}-{number:5}` | How invoices are numbered |
 /// | `INVOICES_CREDIT_NOTE_NUMBER` | `CN-{year}-{number:5}` | How credit notes are numbered |
-/// | `INVOICES_RESET` | `yearly` | When both start again from 1: `yearly` or `never` |
-/// | `INVOICES_TAX_ROUNDING` | `total` | `total`: each rate's tax rounded once on the invoice, as EN 16931 does; `line`: each line's rounded and added up |
-/// | `INVOICES_ROUNDING` | `half_up` | The rounding mode, as laravel-currency names them: `half_up`, `half_even`, `down`... |
+/// | `INVOICES_RESET` | `yearly` | When both start again from 1: `yearly` or `never` ([`Reset`]) |
+/// | `INVOICES_TAX_ROUNDING` | `total` | `total`: each rate's tax rounded once on the invoice, as EN 16931 does; `line`: each line's rounded and added up ([`TaxRounding`]) |
+/// | `INVOICES_ROUNDING` | `half_up` | The rounding mode, as laravel-currency's `Rounding` names it: `half_up`, `half_even`, `down`... |
 /// | `INVOICES_DUE_DAYS` | `30` | Days from issue to the due date, when an invoice doesn't say |
 /// | `INVOICES_ALLOW_VOID` | `false` | Whether `invoice.void()` may cancel an unpaid invoice; off, a credit note corrects it |
 /// | `INVOICES_TIMEZONE` | `UTC` | The timezone an invoice's issue date is in |
@@ -29,16 +32,17 @@ use crate::{Error, Party, TaxRounding};
 /// | `INVOICES_DOWNLOAD_ROUTE` | `true` | Whether the package registers that route; `false` to route `laravel_invoices::download` yourself |
 ///
 /// A setting that isn't one of these values stops the application starting, with an error that
-/// names it.
+/// names it: a disk that isn't defined, a path that leaves the disk, a locale or a country code
+/// that isn't one, among the rest.
 ///
 /// ```no_run
 /// use laravel::Application;
-/// use laravel_invoices::InvoicesConfig;
+/// use laravel_invoices::{InvoicesConfig, TaxRounding};
 ///
 /// let app = Application::configure().with_config(|config, _| {
 ///     let invoices = config.section_mut::<InvoicesConfig>();
 ///     invoices.number = "{year}/{number:4}".to_owned();
-///     invoices.tax_rounding = "line".to_owned();
+///     invoices.tax_rounding = TaxRounding::Line;
 ///     invoices.allow_void = true;
 /// });
 /// # let _ = app;
@@ -76,15 +80,16 @@ pub struct InvoicesConfig {
     /// How credit notes are numbered.
     #[env("INVOICES_CREDIT_NOTE_NUMBER", default = "CN-{year}-{number:5}")]
     pub credit_note_number: String,
-    /// When numbering starts again from 1: `yearly` or `never`.
-    #[env("INVOICES_RESET", default = "yearly")]
-    pub reset: String,
-    /// `total` or `line`.
-    #[env("INVOICES_TAX_ROUNDING", default = "total")]
-    pub tax_rounding: String,
-    /// The rounding mode, as laravel-currency's `Rounding` names it in snake case.
-    #[env("INVOICES_ROUNDING", default = "half_up")]
-    pub rounding: String,
+    /// When numbering starts again from 1.
+    #[env("INVOICES_RESET", default = Reset::Yearly)]
+    pub reset: Reset,
+    /// Where taxes are rounded.
+    #[env("INVOICES_TAX_ROUNDING", default = TaxRounding::Total)]
+    pub tax_rounding: TaxRounding,
+    /// The rounding mode, as laravel-currency's `Rounding` names it in snake case in
+    /// `INVOICES_ROUNDING`.
+    #[env(with = rounding, default = Rounding::HalfUp)]
+    pub rounding: Rounding,
     /// Days from issue to the due date.
     #[env("INVOICES_DUE_DAYS", default = 30)]
     pub due_days: i64,
@@ -126,28 +131,13 @@ impl InvoicesConfig {
             city: self.seller_city.clone(),
             postcode: self.seller_postcode.clone(),
             region: self.seller_region.clone(),
-            country: self.seller_country.as_deref().map(str::to_uppercase),
+            country: self
+                .seller_country
+                .as_deref()
+                .map(|country| country.trim().to_uppercase()),
             tax_id: self.seller_tax_id.clone(),
             email: self.seller_email.clone(),
         }
-    }
-
-    /// `INVOICES_TAX_ROUNDING` as a method.
-    pub(crate) fn tax_rounding(&self) -> Result<TaxRounding, Error> {
-        named(
-            "INVOICES_TAX_ROUNDING",
-            &self.tax_rounding,
-            "`total` or `line`",
-        )
-    }
-
-    /// `INVOICES_ROUNDING` as a mode.
-    pub(crate) fn rounding(&self) -> Result<Rounding, Error> {
-        named(
-            "INVOICES_ROUNDING",
-            &self.rounding,
-            "a rounding mode such as `half_up`, `half_even`, `up` or `down`",
-        )
     }
 
     /// `INVOICES_TIMEZONE` as a timezone.
@@ -163,10 +153,10 @@ impl InvoicesConfig {
         })
     }
 
-    /// Every setting the package reads, checked, for the boot check.
-    pub(crate) fn check(&self) -> Result<(), Error> {
-        self.tax_rounding()?;
-        self.rounding()?;
+    /// Every setting the package reads, checked, for the boot check, with the disks the
+    /// application has. A disk's own settings are checked when it's first used, as resolving one
+    /// here would stop tests faking it.
+    pub(crate) fn check(&self, filesystems: &Filesystems) -> Result<(), Error> {
         self.timezone()?;
         if !(0..=3650).contains(&self.due_days) {
             return Err(Error::config(
@@ -183,16 +173,87 @@ impl InvoicesConfig {
                 ),
             ));
         }
+        let disk = self.disk.as_deref().unwrap_or(&filesystems.default);
+        if !filesystems.disks.contains_key(disk) {
+            return Err(Error::config(
+                "INVOICES_DISK",
+                format!(
+                    "is `{disk}`, which isn't a disk: give one of {}, or add it in with_config with config.filesystems.add_disk(..)",
+                    filesystems
+                        .disks
+                        .keys()
+                        .map(String::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
+        }
+        // What a storage path may hold, as the disks check it when a PDF is written...
+        let leaves = self.path.split('/').any(|part| {
+            part == ".." || part.starts_with(".laravel-storage-") || part.contains('\\')
+        }) || self.path.chars().any(char::is_control);
+        if leaves {
+            return Err(Error::config(
+                "INVOICES_PATH",
+                format!(
+                    "is `{}`: give a directory inside the disk, such as invoices, without `..` or backslashes",
+                    self.path
+                ),
+            ));
+        }
+        if self
+            .locale
+            .replace('_', "-")
+            .parse::<icu_locale::Locale>()
+            .is_err()
+        {
+            return Err(Error::config(
+                "INVOICES_LOCALE",
+                format!(
+                    "is `{}`, which isn't a locale: give a language tag such as en, en-US or de-DE",
+                    self.locale
+                ),
+            ));
+        }
+        if let Some(country) = &self.seller_country
+            && country_code(country).is_none()
+        {
+            return Err(Error::config(
+                "INVOICES_SELLER_COUNTRY",
+                format!("is `{country}`: {COUNTRY}"),
+            ));
+        }
         Ok(())
     }
 }
 
-/// `value`, a serde name such as `half_up`, as a `T`, or the setting's error.
-fn named<T: serde::de::DeserializeOwned>(
-    setting: &str,
-    value: &str,
-    expected: &str,
-) -> Result<T, Error> {
-    serde_json::from_value(serde_json::Value::String(value.trim().to_lowercase()))
-        .map_err(|_| Error::config(setting, format!("is `{value}`: give {expected}")))
+/// `country` as an ISO 3166 alpha-2 code such as `FR`, in capitals, if it's one.
+pub(crate) fn country_code(country: &str) -> Option<String> {
+    let code = country.trim().to_uppercase();
+    (code.len() == 2 && code.chars().all(|char| char.is_ascii_uppercase())).then_some(code)
+}
+
+/// What to give for a country that isn't one.
+pub(crate) const COUNTRY: &str = "give the country's ISO 3166 code, such as DE or FR";
+
+/// `text`, a serde name such as `half_up`, as a `T`.
+pub(crate) fn named<T: serde::de::DeserializeOwned>(text: &str) -> Option<T> {
+    serde_json::from_value(serde_json::Value::String(text.trim().to_lowercase())).ok()
+}
+
+/// `INVOICES_ROUNDING`, as `Rounding` has no `FromStr` of its own.
+fn rounding(env: &Env) -> Option<Rounding> {
+    env.get::<Mode>("INVOICES_ROUNDING").map(|mode| mode.0)
+}
+
+struct Mode(Rounding);
+
+impl FromStr for Mode {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        named(text)
+            .map(Self)
+            .ok_or("give a rounding mode such as `half_up`, `half_even`, `up` or `down`")
+    }
 }

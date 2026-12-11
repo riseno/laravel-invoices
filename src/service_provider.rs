@@ -3,18 +3,19 @@ use std::collections::BTreeMap;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
+use laravel::http::{IntoResponse, Json};
 
 use crate::numbering::Numbering;
-use crate::{InvoicesConfig, Series};
+use crate::{Error, InvoicesConfig, Series};
 
 laravel::db::migrations!(pub(crate) fn migrations = "database/migrations");
 
 /// Registers invoices: the `invoices`, `invoice_lines` and `invoice_counters` migrations, the
 /// `invoices::` views, the series documents are numbered in, and with the `pdf` feature the
 /// signed download route, at `INVOICES_DOWNLOAD_PATH` unless `INVOICES_DOWNLOAD_ROUTE=false`,
-/// and the `invoices:pdf` command. Booting fails, with an error that names
-/// the setting, for a number pattern that could repeat a number and for settings that aren't
-/// one of their values.
+/// and the `invoices:pdf` command, and renders the package's refusals as JSON for a request
+/// that expects it. Booting fails, with an error that names the setting, for a number pattern
+/// that could repeat a number and for settings that aren't one of their values.
 ///
 /// ```no_run
 /// use laravel::Application;
@@ -68,6 +69,17 @@ impl ServiceProvider for InvoicesServiceProvider {
             .namespace("invoices", laravel::embed!("resources/views"));
         let config = app.config().section::<InvoicesConfig>().clone();
         app.instance(Numbering::new(&config, &self.series));
+        // A refusal tells a JSON client what it is and why, in plain words, and leaves the
+        // developer's message, which names the calls to make, to the log...
+        app.errors().render(|refusal: &Error, request, status| {
+            if status.is_server_error() {
+                return None;
+            }
+            tracing::debug!(error = refusal.code(), "{refusal}");
+            request
+                .expects_json()
+                .then(|| (status, Json(refusal.body())).into_response())
+        });
         #[cfg(feature = "pdf")]
         {
             app.commands().add::<crate::PdfCommand>();
@@ -82,9 +94,11 @@ impl ServiceProvider for InvoicesServiceProvider {
     }
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
-        let config = app.config().section::<InvoicesConfig>();
-        config.check()?;
-        app.resolve::<Numbering>().await?.check(config)?;
+        let config = app.config();
+        config
+            .section::<InvoicesConfig>()
+            .check(&config.filesystems)?;
+        app.resolve::<Numbering>().await?.check()?;
         Ok(())
     }
 }

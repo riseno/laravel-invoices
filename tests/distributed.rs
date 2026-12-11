@@ -113,9 +113,12 @@ async fn ten_servers_crediting_one_invoice_at_once_never_give_back_more_than_it_
         })
         .await;
 
+    let seat = cluster
+        .on(0, async || invoice.lines().first().await.unwrap().unwrap())
+        .await;
     let results = race(&cluster, 10, |_| {
-        let invoice = invoice.clone();
-        Box::pin(async move { invoice.credit().quantity(1, 1).await })
+        let (invoice, seat) = (invoice.clone(), seat.clone());
+        Box::pin(async move { invoice.credit().quantity(&seat, 1).await })
     })
     .await;
     let credited: Vec<Invoice> = results
@@ -169,15 +172,54 @@ async fn ten_servers_marking_one_invoice_paid_at_once_mark_it_once() {
     })
     .await;
     let paid = results.iter().filter(|result| result.is_ok()).count();
-    let refused: Vec<String> = results
+    let refused: Vec<&laravel::Error> = results
         .iter()
-        .filter_map(|result| result.as_ref().err().map(ToString::to_string))
+        .filter_map(|result| result.as_ref().err())
         .collect();
     assert_eq!(paid, 1, "{refused:?}");
+    // ...and every other server is told it's done, which a webhook delivered twice ignores...
+    assert!(
+        refused.iter().all(|refusal| refusal.is_already_paid()),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_servers_issuing_at_once_never_number_an_invoice_whose_pdf_cant_be_made() {
+    let cluster = cluster(10).await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    // 20 issues on ten servers at once, every fourth for a buyer no font has a glyph of...
+    let results = race(&cluster, 20, |i| {
+        Box::pin(async move {
+            let buyer = if i % 4 == 0 {
+                "สมชาย ใจดี".to_owned()
+            } else {
+                format!("Customer {i}")
+            };
+            Invoice::make()
+                .buyer(Party::new(buyer))
+                .line(Line::new("Ticket", eur("49.00")))
+                .issue()
+                .await
+                .map(|invoice| invoice.sequence)
+        })
+    })
+    .await;
+    let (issued, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
     assert!(
         refused
             .iter()
-            .all(|refusal| refusal.contains("it's paid already")),
+            .all(|refusal| refusal.as_ref().unwrap_err().is_render()),
         "{refused:?}"
     );
+    assert_eq!(refused.len(), 5);
+    // ...take no number, so the others are numbered 1 to 15, each once...
+    let sequences: BTreeSet<i64> = issued
+        .into_iter()
+        .filter_map(|issued| issued.unwrap())
+        .collect();
+    assert_eq!(sequences, (1..=15).collect());
+    cluster
+        .on(3, async || testing::assert_issued_times(15).await)
+        .await;
 }

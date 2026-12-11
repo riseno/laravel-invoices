@@ -24,15 +24,16 @@ let draft = Invoice::make().buyer(&user).line(Line::new("Design", Money::of("800
 // a draft changes; an issued invoice never does: update!(invoice { .. }) is Err(Error::Issued)
 
 invoice.mark_paid().await?;                                    // InvoicePaid; void() only with INVOICES_ALLOW_VOID
-let credit_note = invoice.credit().quantity(1, 1).await?;      // CN-2026-00001, its share of line 1: InvoiceCredited
+let consulting = &invoice.lines().get().await?[0];             // in the order they were added
+let credit_note = invoice.credit().quantity(consulting, 1).await?; // CN-2026-00001, 1 hour at its share
 
-let html = invoice.html().await?;                              // the invoices::invoice view, yours to override
+let html = invoice.html().await?;                              // a response, from the invoices::invoice view
 # #[cfg(feature = "pdf")] {
 let pdf = invoice.pdf().await?;                                // Typst PDF/A-3, kept on INVOICES_DISK at issue
 let link = laravel::url::temporary_signed_route(laravel_invoices::download, 7.days(), &invoice)?;
 laravel::mail::to("billing@acme.example").send(InvoiceMail::new(&invoice).await?).await?;  // PDF attached
 # }
-user.invoices().get().await?;                                  // tests: laravel_invoices::testing::assert_issued(..)
+let theirs = user.invoices().find_or_fail(invoice.id).await?;  // or a 404 for anyone else's
 # Ok(()) }
 ```
 
@@ -48,6 +49,7 @@ user.invoices().get().await?;                                  // tests: laravel
 - [Credit notes](#credit-notes)
 - [Show, download and send it](#show-download-and-send-it)
 - [Listen for events](#listen-for-events)
+- [Refusals](#refusals)
 - [Invoice ticketing orders](#invoice-ticketing-orders)
 - [Run on many servers](#run-on-many-servers)
 - [Test your application](#test-your-application)
@@ -62,7 +64,12 @@ isn't on crates.io yet; add it from git:
 ```toml
 [dependencies]
 laravel-invoices = { git = "https://github.com/riseno/laravel-invoices" } # features: "organization", "ticketing"
+laravel-currency = "0.1"                                                   # Money, as the examples use it
 ```
+
+`laravel_invoices::prelude` has laravel-currency's `Money`, `Currency` and `Rounding` too.
+laravel-currency's own provider isn't needed for invoices: register it only for its exchange
+rates, its `money` view filter or its validation rules.
 
 Register the provider, set who sells, then run `migrate`:
 
@@ -87,7 +94,8 @@ The provider adds the `invoices`, `invoice_lines` and `invoice_counters` tables 
 named `0001_01_02_*`, so they run before yours), the `invoices::invoice` and `invoices::mail`
 views, and with the default `pdf` feature the signed download route and the `invoices:pdf`
 command. A number pattern that could repeat a number, or a setting that isn't one of its values,
-stops the application starting with an error that names it.
+such as a disk that isn't defined, a path that leaves the disk, a locale or a country code that
+isn't one, stops the application starting with an error that names it.
 
 ## Issue an invoice
 
@@ -111,7 +119,9 @@ assert_eq!(invoice.total, Money::of("288.00", "EUR")?);
 series, an issue date (today in `INVOICES_TIMEZONE`), a due date (`INVOICES_DUE_DAYS`, 30, or
 `.due_in(14)`, `.due_on(date)`), and its totals, which never change after. `.supplied_on(date)`,
 `.notes(..)` and `.payment_terms(..)` add the rest. It fails, and takes no number, for an invoice
-without lines, a buyer or a seller.
+without lines, a buyer or a seller, and for one whose PDF can't be made: with the `pdf`
+feature, the PDF is rendered before the number is taken, so a name no font has fails with
+`Error::Render` and the invoice stays a draft.
 
 ## Lines, discounts and taxes
 
@@ -147,6 +157,18 @@ A price is never below zero, and a discount takes off from nothing up to what th
 to. A line that takes off, such as a deposit already paid, has a negative quantity, and no
 discount: `Line::new("Deposit paid", Money::of("500.00", "EUR")?).quantity(-1)`.
 
+A line that's exempt from VAT, or zero-rated, has a rate of `"0"` of its own, named as the
+invoice should say, so the tax breakdown shows its base, and the notes give the reason:
+
+```rust
+# use laravel_currency::Money;
+use laravel_invoices::{Invoice, Line, Tax};
+
+let workshop = Line::new("Workshop", Money::of("300.00", "EUR")?).tax(Tax::new("VAT", "0"));
+let invoice = Invoice::make().line(workshop).notes("Exempt from VAT under § 4 Nr. 21 UStG.");
+# Ok::<_, laravel_currency::Error>(())
+```
+
 ## Sellers and buyers
 
 The seller is `INVOICES_SELLER_*` unless an invoice names another; the buyer is a model, through
@@ -179,10 +201,21 @@ let theirs = user.invoices().get().await?;               // invoices made out to
 # Ok(()) }
 ```
 
+`user.invoices().find_or_fail(id)` is one of the user's, or a `404` for anyone else's, as
+Cashier's `findInvoiceOrFail` is.
+
 With the `organization` feature, `.seller(&organization)` sells as a laravel-organization
-organization: its name, and the details in its settings' `invoices` object (`address`, `city`,
-`postcode`, `region`, `country`, `tax_id`, `email`), numbered apart from other organizations'.
-Without it, `.organization(id)` numbers an invoice for a seller organization of your own.
+organization: its name, and the details in its settings' `invoices` object, numbered apart from
+other organizations':
+
+```json
+{ "address": ["Torstraße 9"], "postcode": "10115", "city": "Berlin", "country": "DE", "tax_id": "DE987654321" }
+```
+
+`address` is a street line, or a list of them; `region` and `email` may be there too, each
+text, and `country` an ISO 3166 code. Any other key or shape fails `save()` and `issue()` with
+`Error::Config` naming it, such as `settings.invoices.postcode`. Without the feature,
+`.organization(id)` numbers an invoice for a seller organization of your own.
 
 ## Drafts
 
@@ -247,7 +280,7 @@ let void = invoice.void().await?;          // with INVOICES_ALLOW_VOID=true: unp
 ```
 
 Voiding is off by default. Some countries, France and Germany for example, correct an issued
-invoice only with a credit note, so `void()` fails with `Error::Transition`, which says to
+invoice only with a credit note, so `void()` fails with `Error::NotAllowed`, which says to
 [credit it](#credit-notes) instead. Where the law lets you void an unpaid invoice, turn it on:
 
 ```ini
@@ -255,6 +288,8 @@ INVOICES_ALLOW_VOID=true                        # or allow_void in InvoicesConfi
 ```
 
 A void invoice keeps its number, so the series has no gap, and `InvoiceVoided` is dispatched.
+Paying or voiding one twice fails with `Error::AlreadyPaid` or `Error::AlreadyVoided`, which a
+webhook delivered twice takes as done: see [Refusals](#refusals).
 
 ## Credit notes
 
@@ -262,7 +297,8 @@ A void invoice keeps its number, so the series has no gap, and `InvoiceVoided` i
 use laravel_invoices::prelude::*;
 
 # async fn example(invoice: Invoice) -> laravel::Result<()> {
-let returned = invoice.credit().quantity(2, 1).notes("One returned").await?; // 1 of line 2, at its share
+let lines = invoice.lines().get().await?;
+let returned = invoice.credit().quantity(&lines[1], 1).notes("One returned").await?; // at its share
 let goodwill = invoice
     .credit()
     .line(Line::new("Late delivery", Money::of("15.00", "EUR")?).tax(Tax::new("VAT", "20")))
@@ -285,7 +321,7 @@ it wouldn't count against its invoice.
 
 ```rust,no_run
 # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-let html = invoice.html().await?;              // resources/views/vendor/invoices/invoice.html overrides it
+let html = invoice.html().await?;              // a response; resources/views/vendor/invoices/invoice.html overrides it
 let document = invoice.document().await?;      // what both templates show, every amount written out
 # #[cfg(feature = "pdf")] {
 let pdf = invoice.pdf().await?;                // resources/views/vendor/invoices/invoice.typ overrides it
@@ -300,7 +336,7 @@ is rendered once its transaction commits and kept on `INVOICES_DISK` (the defaul
 `INVOICES_PATH/INV-2026-00001.pdf` (`invoices/{organization}/..` for an organization's), and
 read from there ever after, so it never changes, even if the template does. One that wasn't
 kept, as when the disk was down, is rendered on first use; `invoices:pdf` keeps every missing
-one. A draft's PDF is marked as one and never kept. A file already at the path is used only
+one. A draft's PDF is titled `Draft invoice` and never kept. A file already at the path is used only
 when it's this invoice's, byte for byte: one that isn't, as when a database restored from a
 backup gives a number again, or staging shares the bucket, is never served or written over,
 and the PDF fails with `Error::Config` naming the file.
@@ -325,6 +361,16 @@ use laravel::url;
 # fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
 let link = url::temporary_signed_route(laravel_invoices::download, 7.days(), &invoice)?;
 # Ok(()) }
+# #[cfg(feature = "pdf")]
+# mod page {
+# use laravel::prelude::*;
+# use laravel_invoices::HasInvoices;
+# #[laravel::model::model] pub struct User { pub id: u64, pub name: String }
+# impl HasInvoices for User {}
+pub async fn download(Authenticated(user): Authenticated<User>, Params(id): Params<i64>) -> laravel::Result<laravel::http::Download> {
+    user.invoices().find_or_fail(id).await?.download().await   // a 404 for another's
+}
+# }
 ```
 
 Move the route if `/invoices` is yours, or turn it off:
@@ -366,8 +412,8 @@ mail::to("billing@acme.example").queue(InvoiceMail::new(&invoice).await?).await?
 ```
 
 Money is shown in `INVOICES_LOCALE` (`en`), through laravel-currency: `€4,341.60`, or
-`4.341,60 €` in `de-DE`. The templates' labels are English; override the views to translate
-them.
+`4.341,60 €` in `de-DE`. The templates' labels and dates are English (`15 January 2027`);
+override the views to translate them.
 
 ## Listen for events
 
@@ -389,6 +435,32 @@ pub async fn record_revenue(event: Event<InvoiceIssued>) -> laravel::Result<()> 
     println!("{} for {}", event.invoice.name(), event.invoice.total);
     Ok(())
 }
+```
+
+## Refusals
+
+Each refusal is an `Error` whose message says what to do next in code. A step done already,
+`AlreadyIssued`, `AlreadyPaid` or `AlreadyVoided`, changed nothing, so a listener or a webhook
+delivered twice takes it as done; `NotAllowed` is a real refusal, such as crediting a void
+invoice. `InvoicesError`, in the prelude, checks which it is:
+
+```rust,no_run
+use laravel_invoices::prelude::*;
+
+# async fn example(invoice: Invoice) -> laravel::Result<()> {
+match invoice.mark_paid().await {
+    Err(error) if error.is_already_paid() => {}   // the payment webhook came twice
+    result => { result?; }
+}
+# Ok(()) }
+```
+
+Returned from a handler with `?`, a refusal answers `409` or `422`, and a request that expects
+JSON gets a stable code, a message in plain words and the refusal's fields, as laravel-ticketing's
+refusals do; the developer's message goes to the log:
+
+```json
+{ "error": "already_paid", "message": "INV-2026-00001 is paid already.", "invoice": "INV-2026-00001" }
 ```
 
 ## Invoice ticketing orders
@@ -414,10 +486,51 @@ fees over the fees, and the rest over the tickets, so the credit note comes to t
 `amount` and `tax` exactly. A refund of tickets leaves out the fees that aren't refundable, and
 money given back once every ticket went back, as `order.refund().amount(..)` may, is of the
 fees those refunds kept. Tickets given back count against their line, so a credit of the line
-after them gives back only the rest. Call them from listeners of laravel-ticketing's `OrderPaid`
-and `RefundIssued` to invoice every order: an order has one invoice and a refund one credit
-note, on any number of servers, so a listener delivered twice, or on two servers at once, fails
-the second time with `Error::Transition`.
+after them gives back only the rest. An order has one invoice and a refund one credit note, on
+any number of servers, so a listener of laravel-ticketing's `OrderPaid` or `RefundIssued`
+delivered twice, or on two servers at once, fails the second time with `Error::AlreadyIssued`,
+which it takes as done, and passes any other refusal on. A guest's order is made out to its
+email:
+
+```rust,no_run
+# #[cfg(feature = "ticketing")]
+# mod listeners {
+# #[laravel::model::model] pub struct User { pub id: i64, pub name: String, pub email: String }
+# impl laravel_invoices::HasInvoices for User {}
+use laravel::event::{Event, listener};
+use laravel_invoices::prelude::*;
+use laravel_ticketing::{Order, OrderPaid, Refund, RefundIssued};
+
+#[listener]
+pub async fn invoice_order(paid: Event<OrderPaid>) -> laravel::Result<()> {
+    let order = Order::find_or_fail(paid.order_id).await?;
+    let issued = async {
+        let invoice = Invoice::for_order(&order).await?;
+        match order.user_id {
+            Some(id) => invoice.buyer(&User::find_or_fail(id).await?).issue().await,
+            None => invoice.buyer(Party::new(order.email.clone().unwrap_or_default())).issue().await,
+        }
+    };
+    match issued.await {
+        Err(error) if error.is_already_issued() => Ok(()),   // delivered twice: done
+        result => result.map(drop),
+    }
+}
+
+#[listener]
+pub async fn credit_refund(issued: Event<RefundIssued>) -> laravel::Result<()> {
+    let refund = Refund::find_or_fail(issued.refund_id).await?;
+    let order = Order::find_or_fail(refund.order_id).await?;
+    let Some(invoice) = Invoice::of_order(&order).await? else {
+        return Err(laravel::Error::msg(format!("order {} has no invoice to credit", order.id)));
+    };
+    match invoice.credit_refund(&refund).await {
+        Err(error) if error.is_already_issued() => Ok(()),
+        result => result.map(drop),
+    }
+}
+# }
+```
 
 ## Run on many servers
 
@@ -428,10 +541,12 @@ The database is the only thing servers share, and the numbers are its:
   `UPDATE invoice_counters SET number = number + 1 WHERE series = ? AND organization_id = ? AND
   period = ?`, read back in the issuing transaction. The row stays locked until the transaction
   ends, so servers issuing in one series take turns, and a transaction that rolls back, such as
-  a checkout that failed after its invoice was issued, gives its number back. The first number
-  of a period inserts the row, and a server that loses that race takes the next number. No
-  process lock, no cache lock, no `MAX(number) + 1`; a unique index on the counter and the
-  number backs it up.
+  a checkout that failed after its invoice was issued, gives its number back. Before its
+  transaction, an issue makes its series' row for the period if there's none, in a transaction
+  of its own, so servers issuing the first number of a year at once take turns on it too, where
+  each inserting it would deadlock on MySQL; inside a transaction of yours, the issue inserts it,
+  and a server that loses that race takes the next number. No process lock, no cache lock, no
+  `MAX(number) + 1`; a unique index on the counter and the number backs it up.
 - Issuing is one guarded transition, `UPDATE invoices SET status = 'issued' WHERE id = ? AND
   status = 'draft'`, so a draft issued on two servers at once is issued once.
 - An issue date never goes back in a series: a server whose clock is behind dates its invoice
@@ -461,8 +576,13 @@ let issued = testing::issued().await?;     // in the order they were issued
 # Ok(()) }
 ```
 
-`laravel::event::fake()` records `InvoiceIssued` and the rest, and `laravel::storage::fake(disk)`
-keeps PDFs in a temporary directory.
+`laravel::event::fake()` records `InvoiceIssued` and the rest. Fake the disk the PDFs are kept
+on, `INVOICES_DISK` or the default disk, in every test that issues, before it issues:
+`let _pdfs = laravel::storage::fake("local")?;`. Otherwise each issue keeps its PDF on the real
+disk, the test's rolled-back database gives the next run the same number, and its PDF meets the
+last run's file, which is another document's, so `pdf()` and the download fail with
+`Error::Config`. The same goes for `migrate:fresh` in development: clear `INVOICES_PATH` on the
+disk with it.
 
 ## E-invoicing
 
@@ -476,9 +596,10 @@ and exemption reasons on taxes, UN/ECE unit codes, and the seller's legal regist
 
 ## What isn't supported yet
 
-- E-invoicing, above; VAT categories, reverse charge and exemption reasons are notes for now.
+- E-invoicing, above; VAT categories, reverse charge and exemption reasons are notes for now,
+  beside a rate of `"0"`.
 - Taxes on taxes (Quebec's), and discounts or charges on the whole invoice rather than a line.
-- Translated labels in the templates (override the views).
+- Translated labels and dates in the templates (override the views).
 - Quotes and pro formas, laravel-ticketing's quotes among them: a draft is a quote until it's
   issued.
 - Bulk query updates and deletes of `invoices` and `invoice_lines` skip model hooks, so they

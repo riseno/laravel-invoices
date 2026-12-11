@@ -41,9 +41,7 @@ async fn assert_one_to_one(order: &Order, invoice: &Invoice) {
             _ => false,
         })
         .collect();
-    let invoiced = (invoice.lines().order_by(InvoiceLine::id).get())
-        .await
-        .unwrap();
+    let invoiced = (invoice.lines().get()).await.unwrap();
     assert_eq!(sold.len(), invoiced.len(), "{invoiced:#?}");
     for (sold, line) in sold.into_iter().zip(&invoiced) {
         let discount: i64 = (under(sold, LineKind::Discount).iter())
@@ -83,9 +81,7 @@ async fn assert_one_to_one(order: &Order, invoice: &Invoice) {
 
 /// The descriptions of a document's lines, in order.
 async fn described(invoice: &Invoice) -> Vec<String> {
-    let lines = (invoice.lines().order_by(InvoiceLine::id).get())
-        .await
-        .unwrap();
+    let lines = (invoice.lines().get()).await.unwrap();
     lines.into_iter().map(|line| line.description).collect()
 }
 
@@ -179,12 +175,12 @@ async fn a_paid_order_is_invoiced_line_for_line_and_its_refunds_credited_to_the_
                     .map(|found| found.id),
                 Some(invoice.id)
             );
+            let again = Invoice::for_order(&order).await.unwrap_err();
+            assert!(again.is_already_issued(), "{again}");
             assert!(
-                Invoice::for_order(&order)
-                    .await
-                    .unwrap_err()
+                again
                     .to_string()
-                    .contains("invoice already")
+                    .contains(&format!("{} is issued already", invoice.name()))
             );
 
             // One ticket back: its share of the ticket line, the booking fee and their VAT...
@@ -324,9 +320,7 @@ async fn a_bundle_is_a_line_a_ticket_type_its_taxed_fee_one_tax_a_rate_and_money
                 ]
             );
             // The booking fee is taxed as the tickets it's on, one tax a rate...
-            let lines = (invoice.lines().order_by(InvoiceLine::id).get())
-                .await
-                .unwrap();
+            let lines = (invoice.lines().get()).await.unwrap();
             let rates: Vec<&str> = (lines[2].taxes.iter())
                 .map(|tax| tax.percent.as_str())
                 .collect();
@@ -346,7 +340,8 @@ async fn a_bundle_is_a_line_a_ticket_type_its_taxed_fee_one_tax_a_rate_and_money
                 assert_eq!((credit.total, credit.tax), (refund.amount, refund.tax));
                 // ...tickets given back count against their line, as a credit of it would...
                 if refund.id == back.id {
-                    let again = invoice.credit().quantity(2, 2).await.unwrap_err();
+                    let parking = &invoice.lines().get().await.unwrap()[1];
+                    let again = invoice.credit().quantity(parking, 2).await.unwrap_err();
                     assert!(
                         again
                             .to_string()
@@ -362,7 +357,8 @@ async fn a_bundle_is_a_line_a_ticket_type_its_taxed_fee_one_tax_a_rate_and_money
 }
 
 /// What `work` made of `order`, run on four servers twice each at once, as a listener delivered
-/// more than once is; each run that made nothing was refused with `Error::Transition`.
+/// more than once is; each run that made nothing was refused as done already, which is all such
+/// a listener ignores.
 async fn at_once<F>(
     cluster: &Cluster,
     order: &Order,
@@ -381,13 +377,7 @@ where
     for task in tasks {
         match task.await.unwrap() {
             Ok(document) => made.push(document),
-            Err(refused) => assert!(
-                matches!(
-                    Error::from_laravel(&refused),
-                    Some(Error::Transition { .. })
-                ),
-                "{refused}"
-            ),
+            Err(refused) => assert!(refused.is_already_issued(), "{refused}"),
         }
     }
     made

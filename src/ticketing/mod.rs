@@ -9,7 +9,7 @@ use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, Ticket}
 
 use crate::models::Fixed;
 use crate::models::totals::{self, ToPrice};
-use crate::{Error, Invoice, InvoiceKind, InvoiceLine, Line, PendingInvoice, Tax, TaxRounding};
+use crate::{Error, Invoice, InvoiceKind, Line, PendingInvoice, Tax, TaxRounding};
 
 /// The table an invoice made from an order names as its source.
 const ORDERS: &str = "ticketing_orders";
@@ -40,7 +40,8 @@ impl Invoice {
     /// ```
     ///
     /// An order that wasn't paid is refused with [`Error::Incomplete`], and one invoiced
-    /// already with [`Error::Transition`], on any number of servers: an order has one invoice.
+    /// already with [`Error::AlreadyIssued`], on any number of servers: an order has one
+    /// invoice, so a listener of `OrderPaid` delivered twice takes that as done.
     pub async fn for_order(order: &Order) -> laravel::Result<PendingInvoice> {
         let name = format!("Order {}", order.id);
         if !matches!(
@@ -49,20 +50,16 @@ impl Invoice {
         ) {
             return Err(Error::Incomplete {
                 invoice: name,
-                message: format!(
-                    "it's {}: invoice an order once it's paid",
-                    order.status.as_str()
-                ),
+                message: format!("it's {}", order.status.as_str()),
+                hint: "invoice an order once it's paid".to_owned(),
             }
             .into());
         }
         if let Some(invoice) = Self::of_order(order).await? {
-            return Err(invoice
-                .refuse(
-                    "made again",
-                    format!("it's {name}'s invoice already: credit it for a refund"),
-                )
-                .into());
+            return Err(Error::AlreadyIssued {
+                invoice: invoice.name(),
+            }
+            .into());
         }
         let mapped = map(order).await?;
         // Priced as the invoice will be: every tax is given, so the settings change nothing...
@@ -85,10 +82,8 @@ impl Invoice {
         if total != order.total {
             return Err(Error::Incomplete {
                 invoice: name,
-                message: format!(
-                    "its lines don't add up to its total of {}: invoice it from its lines with Invoice::make() instead",
-                    order.total
-                ),
+                message: format!("its lines don't add up to its total of {}", order.total),
+                hint: "invoice it from its lines with Invoice::make() instead".to_owned(),
             }
             .into());
         }
@@ -122,8 +117,8 @@ impl Invoice {
     }
 
     /// A credit note for a laravel-ticketing refund of the order this invoice was made for, and
-    /// the only one: a second for the same refund fails with [`Error::Transition`], on any
-    /// number of servers, so a listener that runs twice credits it once. It
+    /// the only one: a second for the same refund fails with [`Error::AlreadyIssued`], on any
+    /// number of servers, so a listener of `RefundIssued` that runs twice credits it once. It
     /// gives back exactly the refund's `amount`, with its `tax`, shared over the invoice's
     /// lines as the refund's tickets, fees and taxes were: the refund's tax over the lines'
     /// taxes, its fees over the fees, and the rest over the tickets. A refund of tickets leaves
@@ -146,10 +141,11 @@ impl Invoice {
             return Err(self
                 .refuse(
                     "credited",
-                    format!(
+                    &format!(
                         "it wasn't made for order {}, which the refund is of",
                         refund.order_id
                     ),
+                    "credit the refund on Invoice::of_order(&order)",
                 )
                 .into());
         }
@@ -158,12 +154,10 @@ impl Invoice {
             .first()
             .await?;
         if let Some(credit_note) = credited {
-            return Err(credit_note
-                .refuse(
-                    "made again",
-                    format!("it's refund {}'s credit note already", refund.id),
-                )
-                .into());
+            return Err(Error::AlreadyIssued {
+                invoice: credit_note.name(),
+            }
+            .into());
         }
         let order = Order::find_or_fail(refund.order_id).await?;
         let mapped = map(&order).await?;
@@ -185,7 +179,7 @@ impl Invoice {
             .credit()
             .notes(format!("Refund of order {}: {}", order.id, refund.reason))
             .source(REFUNDS, refund.id);
-        let ids: Vec<i64> = (self.lines().order_by(InvoiceLine::id).get().await?)
+        let ids: Vec<i64> = (self.lines().get().await?)
             .iter()
             .map(|line| line.id)
             .collect();

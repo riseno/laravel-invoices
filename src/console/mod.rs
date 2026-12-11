@@ -32,7 +32,7 @@ impl PdfCommand {
         let stored = missing.len() - failed;
         if failed > 0 {
             return Err(laravel::Error::msg(format!(
-                "kept {stored} PDFs, and {failed} failed: run invoices:pdf again once the disk or the template is fixed"
+                "kept {stored} PDFs, and {failed} failed: run invoices:pdf again once the disk, the template or the fonts are fixed"
             )));
         }
         console.success(format!("Kept {stored} PDFs."));

@@ -18,7 +18,7 @@ mod ticketing;
 pub use config::InvoicesConfig;
 #[cfg(feature = "pdf")]
 pub use console::PdfCommand;
-pub use error::Error;
+pub use error::{Error, InvoicesError};
 pub use events::{InvoiceCredited, InvoiceIssued, InvoicePaid, InvoiceVoided};
 #[cfg(feature = "pdf")]
 pub use http::download;
@@ -32,14 +32,14 @@ pub use render::InvoiceMail;
 pub use render::{Document, DocumentLine, DocumentTax, PartyLines};
 pub use service_provider::InvoicesServiceProvider;
 
-/// What most code needs: `use laravel_invoices::prelude::*;`, with laravel-currency's `Money`
-/// and `Rounding` beside the package's own.
+/// What most code needs: `use laravel_invoices::prelude::*;`, with laravel-currency's `Money`,
+/// `Currency` and `Rounding` beside the package's own.
 pub mod prelude {
     #[cfg(feature = "pdf")]
     pub use crate::InvoiceMail;
     pub use crate::{
-        Error, HasInvoices, Invoice, InvoiceKind, InvoiceLine, InvoiceStatus,
+        Error, HasInvoices, Invoice, InvoiceKind, InvoiceLine, InvoiceStatus, InvoicesError,
         InvoicesServiceProvider, Line, Party, Tax,
     };
-    pub use laravel_currency::{Money, Rounding};
+    pub use laravel_currency::{Currency, Money, Rounding};
 }

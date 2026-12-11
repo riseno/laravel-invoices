@@ -2,7 +2,7 @@ use laravel::db::{self, Value};
 use laravel::model::Model;
 use serde::{Deserialize, Serialize};
 
-use crate::Invoice;
+use crate::{Error, Invoice};
 
 /// A seller's or buyer's details, as an invoice shows them and keeps them: copied onto the
 /// invoice when it's made, so a customer who moves later doesn't change their old invoices.
@@ -206,7 +206,8 @@ mod private {
 /// ```
 ///
 /// `Invoice::make().buyer(&user)` copies the details onto the invoice and remembers the model,
-/// so `user.invoices()` finds it.
+/// so `user.invoices()` finds it, and `user.invoices().find_or_fail(id)` finds one of theirs, or
+/// fails with a `404` for anyone else's, as Cashier's `findInvoiceOrFail` does.
 pub trait HasInvoices: Model<Key: BuyerKey> {
     /// The details an invoice shows for the model: its `name` and `email` columns. Override it
     /// to add an address and a tax ID.
@@ -232,13 +233,14 @@ pub trait HasInvoices: Model<Key: BuyerKey> {
     }
 
     /// The invoices and credit notes made out to the model, drafts too, oldest first: a query,
-    /// as a relation's is.
+    /// as a relation's is. `.find_or_fail(id)` on it is one of theirs, or a `404`.
     ///
     /// ```no_run
     /// use laravel_invoices::{Invoice, InvoiceStatus};
     ///
-    /// # async fn example(user: impl laravel_invoices::HasInvoices) -> laravel::Result<()> {
+    /// # async fn example(user: impl laravel_invoices::HasInvoices, id: i64) -> laravel::Result<()> {
     /// let unpaid = user.invoices().filter(Invoice::status.eq(InvoiceStatus::Issued)).get().await?;
+    /// let theirs = user.invoices().find_or_fail(id).await?;
     /// # Ok(()) }
     /// ```
     fn invoices(&self) -> db::Builder<Invoice> {
@@ -292,38 +294,120 @@ impl<M: HasInvoices> IntoBuyer for &M {
 /// let invoice = Invoice::make().seller(Party::new("Studio Nord GmbH").country("DE"));
 /// ```
 pub trait IntoSeller {
-    /// The details, and the organization whose numbering the invoice takes, if any.
-    fn into_seller(self) -> (Party, Option<i64>);
+    /// The details, and the organization whose numbering the invoice takes, if any, or why they
+    /// can't be a seller's.
+    fn into_seller(self) -> Result<(Party, Option<i64>), Error>;
 }
 
 impl IntoSeller for Party {
-    fn into_seller(self) -> (Party, Option<i64>) {
-        (self, None)
+    fn into_seller(self) -> Result<(Party, Option<i64>), Error> {
+        Ok((self, None))
     }
 }
 
-/// An organization sells under its name and the details in its settings' `invoices` object
-/// (`address`, `city`, `postcode`, `region`, `country`, `tax_id`, `email`, as [`Party`] names
-/// them), and numbers its invoices apart from other organizations'.
+/// An organization sells under its name and the details in its settings' `invoices` object, as
+/// [`Party`] names them: `address`, a street line or a list of them, and `city`, `postcode`,
+/// `region`, `country` (its ISO 3166 code), `tax_id` and `email`, each text. It numbers its
+/// invoices apart from other organizations'. Any other key or shape is refused with
+/// [`Error::Config`] naming it, such as `settings.invoices.postcode`, when the invoice is saved
+/// or issued, so no detail is left off without a word.
 ///
 /// ```no_run
-/// # async fn example(acme: laravel_organization::Organization) -> laravel::Result<()> {
+/// # async fn example(mut acme: laravel_organization::Organization) -> laravel::Result<()> {
 /// use laravel_invoices::Invoice;
+/// use laravel_organization::HasSettings;
 ///
+/// acme.settings_mut().set("invoices", serde_json::json!({
+///     "address": "Torstraße 9",
+///     "postcode": "10115",
+///     "city": "Berlin",
+///     "country": "DE",
+///     "tax_id": "DE987654321",
+/// })).await?;
 /// let invoice = Invoice::make().seller(&acme);
 /// # Ok(()) }
 /// ```
 #[cfg(feature = "organization")]
 impl IntoSeller for &laravel_organization::Organization {
-    fn into_seller(self) -> (Party, Option<i64>) {
-        let mut party: Party = self
-            .settings
-            .get("invoices")
-            .and_then(|details| serde_json::from_value(details.clone()).ok())
-            .unwrap_or_default();
+    fn into_seller(self) -> Result<(Party, Option<i64>), Error> {
+        let mut party = match self.settings.get("invoices") {
+            Some(details) => organization_details(details, &self.name)?,
+            None => Party::default(),
+        };
         if party.name.trim().is_empty() {
             party.name.clone_from(&self.name);
         }
-        (party, Some(self.id))
+        Ok((party, Some(self.id)))
     }
+}
+
+/// The organization `name`'s `settings.invoices` as a seller's details, or the error that names
+/// the key that isn't one.
+#[cfg(feature = "organization")]
+fn organization_details(details: &serde_json::Value, name: &str) -> Result<Party, Error> {
+    use serde_json::Value;
+
+    let refuse = |key: &str, message: String| {
+        Error::config(
+            &format!("settings.invoices{key}"),
+            format!("of the organization `{name}` {message}"),
+        )
+    };
+    let Value::Object(fields) = details else {
+        return Err(refuse(
+            "",
+            format!(
+                "is {details}: give an object such as {{\"address\": \"Torstraße 9\", \"city\": \"Berlin\"}}"
+            ),
+        ));
+    };
+    let mut party = Party::default();
+    for (key, value) in fields {
+        let at = format!(".{key}");
+        let text = || match value {
+            Value::Null => Ok(None),
+            Value::String(text) => Ok(Some(text.clone())),
+            other => Err(refuse(&at, format!("is {other}: give it as text"))),
+        };
+        match key.as_str() {
+            "name" => party.name = text()?.unwrap_or_default(),
+            "address" => {
+                let lines = match value {
+                    Value::Null => Some(Vec::new()),
+                    Value::String(line) => Some(vec![line.clone()]),
+                    Value::Array(lines) => (lines.iter())
+                        .map(|line| line.as_str().map(str::to_owned))
+                        .collect(),
+                    _ => None,
+                };
+                party.address = lines.ok_or_else(|| {
+                    refuse(
+                        &at,
+                        format!("is {value}: give a street line, or a list of them, as text"),
+                    )
+                })?;
+            }
+            "city" => party.city = text()?,
+            "postcode" => party.postcode = text()?,
+            "region" => party.region = text()?,
+            "country" => {
+                party.country = (text()?)
+                    .map(|country| {
+                        crate::config::country_code(&country).ok_or_else(|| {
+                            refuse(&at, format!("is `{country}`: {}", crate::config::COUNTRY))
+                        })
+                    })
+                    .transpose()?;
+            }
+            "tax_id" => party.tax_id = text()?,
+            "email" => party.email = text()?,
+            _ => {
+                return Err(refuse(
+                    &at,
+                    "isn't a detail an invoice shows: give address, city, postcode, region, country, tax_id or email".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(party)
 }

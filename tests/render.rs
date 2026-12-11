@@ -76,16 +76,19 @@ async fn the_html_of_an_invoice_a_draft_and_a_credit_note_is_as_the_golden_files
     cluster
         .on(0, async || {
             let draft = acme().save().await.unwrap();
-            golden("draft.html", &draft.html().await.unwrap());
+            golden("draft.html", draft.html().await.unwrap().as_str());
             let invoice = draft.issue().await.unwrap();
-            golden("invoice.html", &invoice.html().await.unwrap());
+            golden("invoice.html", invoice.html().await.unwrap().as_str());
             let credit_note = invoice
                 .credit()
-                .quantity(1, 1)
+                .quantity(&invoice.lines().get().await.unwrap()[0], 1)
                 .notes("One hour too many.")
                 .await
                 .unwrap();
-            golden("credit-note.html", &credit_note.html().await.unwrap());
+            golden(
+                "credit-note.html",
+                credit_note.html().await.unwrap().as_str(),
+            );
         })
         .await;
 }
@@ -167,7 +170,9 @@ async fn a_drafts_pdf_is_marked_and_never_kept() {
             let draft = acme().save().await.unwrap();
             let text = text(&draft.pdf().await.unwrap());
             assert!(
-                text.contains("DRAFT") && text.contains(&format!("Draft {}", draft.id)),
+                text.contains("Draft invoice")
+                    && text.contains("DRAFT")
+                    && text.contains(&format!("Draft {}", draft.id)),
                 "{text}"
             );
             assert_eq!(
@@ -321,7 +326,7 @@ async fn an_application_overrides_the_html_and_the_pdf_templates() {
     app.scope(async || {
         let invoice = acme().issue().await.unwrap();
         assert_eq!(
-            invoice.html().await.unwrap(),
+            invoice.html().await.unwrap().as_str(),
             "<h1>Rechnung INV-2026-00001</h1>"
         );
         let text = text(&invoice.pdf().await.unwrap());
@@ -361,7 +366,7 @@ async fn what_buyers_and_sellers_write_is_text_in_the_html_the_pdf_and_the_email
                 .issue()
                 .await
                 .unwrap();
-            let html = invoice.html().await.unwrap();
+            let html = invoice.html().await.unwrap().into_string();
             assert!(
                 !html.contains("<script>") && html.contains("&lt;script&gt;alert(1)"),
                 "{html}"
@@ -424,6 +429,12 @@ async fn a_file_at_an_invoices_path_that_isnt_its_pdf_is_never_served_or_written
                 "{refused}"
             );
             assert!(InvoiceMail::new(&second).await.is_err());
+            cluster
+                .app()
+                .command("invoices:pdf")
+                .await
+                .assert_failed()
+                .assert_error_output_contains("once the disk, the template or the fonts are fixed");
         })
         .await;
     let file = std::fs::read(cluster.files.join("invoices/INV-2026-00001.pdf")).unwrap();
@@ -431,27 +442,44 @@ async fn a_file_at_an_invoices_path_that_isnt_its_pdf_is_never_served_or_written
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_name_no_font_has_is_named_and_shown_with_the_applications_fonts() {
+async fn an_invoice_whose_pdf_cant_be_made_is_never_issued_and_takes_no_number() {
     let cluster = one().await;
-    let invoice = cluster
+    let zhang = || {
+        Invoice::make()
+            .buyer(Party::new("张伟"))
+            .line(Line::new("Design\u{7}\u{1b}[31m", eur("1.00")))
+            .notes("Paid\tin full.\nThank you.")
+    };
+    let draft = cluster
         .on(0, async || {
-            let invoice = Invoice::make()
-                .buyer(Party::new("张伟"))
-                .line(Line::new("Design\u{7}\u{1b}[31m", eur("1.00")))
-                .notes("Paid\tin full.\nThank you.")
-                .issue()
-                .await
-                .unwrap();
-            let refused = invoice.pdf().await.unwrap_err().to_string();
+            let events = laravel::event::fake();
+            // Issued at once, or saved and issued later, it's refused before it takes a number...
+            let refused = zhang().issue().await.unwrap_err();
+            assert!(refused.is_render(), "{refused}");
+            let message = refused.to_string();
             assert!(
-                refused.contains("no font has `伟` (U+4F1F), `张` (U+5F20)")
-                    && refused.contains("to resources/fonts"),
-                "{refused}"
+                message.contains("no font has `伟` (U+4F1F), `张` (U+5F20)")
+                    && message.contains("to resources/fonts"),
+                "{message}"
             );
-            invoice
+            let draft = zhang().save().await.unwrap();
+            assert!(draft.issue().await.unwrap_err().is_render());
+            let draft = Invoice::find_or_fail(draft.id).await.unwrap();
+            assert_eq!(
+                (draft.status, draft.number.as_deref()),
+                (InvoiceStatus::Draft, None)
+            );
+            laravel_invoices::testing::assert_nothing_issued().await;
+            events.assert_not_dispatched::<laravel_invoices::InvoiceIssued>();
+            // ...so the next invoice takes the first number...
+            let next = acme().issue().await.unwrap();
+            assert_eq!(next.number.as_deref(), Some("INV-2026-00001"));
+            draft
         })
         .await;
 
+    // ...and with fonts that have the name in the application's resources/fonts, it's issued, its
+    // characters shown and its control characters left out...
     let base = std::env::temp_dir().join(format!("invoices-fonts-{}", std::process::id()));
     std::fs::create_dir_all(base.join("resources/fonts")).unwrap();
     std::fs::copy(
@@ -465,14 +493,15 @@ async fn a_name_no_font_has_is_named_and_shown_with_the_applications_fonts() {
             providers.add(InvoicesServiceProvider::new());
         })
         .create();
+    app.travel_to(
+        "2026-12-11T09:30:00Z"
+            .parse::<laravel::time::Timestamp>()
+            .unwrap(),
+    );
     app.scope(async || {
-        let pdf = Invoice::find_or_fail(invoice.id)
-            .await
-            .unwrap()
-            .pdf()
-            .await
-            .unwrap();
-        let text = text(&pdf);
+        let invoice = draft.issue().await.unwrap();
+        assert_eq!(invoice.number.as_deref(), Some("INV-2026-00002"));
+        let text = text(&invoice.pdf().await.unwrap());
         assert!(
             text.contains("张伟") && text.contains("Design[31m"),
             "{text}"
@@ -480,4 +509,57 @@ async fn a_name_no_font_has_is_named_and_shown_with_the_applications_fonts() {
     })
     .await;
     std::fs::remove_dir_all(&base).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invoice_whose_disk_cant_keep_its_pdf_is_never_issued() {
+    // A disk the application defines, which reads through itself, so it can't be opened...
+    let cluster = cluster_with(1, |builder, _| {
+        builder
+            .with_env("INVOICES_DISK", "looped")
+            .with_config(|config, _| {
+                config.filesystems.add_disk(
+                    "looped",
+                    laravel::config::filesystems::ReadThroughDisk::new("looped", "invoices"),
+                );
+            })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    cluster
+        .on(0, async || {
+            let refused = acme().issue().await.unwrap_err();
+            assert!(refused.is_config(), "{refused}");
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("INVOICES_DISK is `looped`, which can't keep PDFs"),
+                "{refused}"
+            );
+            laravel_invoices::testing::assert_nothing_issued().await;
+        })
+        .await;
+}
+
+/// `GET /invoices/{invoice}`, as an application's own page routes it.
+async fn show(invoice: Invoice) -> laravel::Result<laravel::view::Html> {
+    invoice.html().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invoices_html_is_a_response_of_its_own() {
+    let cluster = cluster_with(1, |builder, _| {
+        builder.with_routing(|routing, _| {
+            routing.routes(|route| {
+                route.get("/invoices/{invoice}", show);
+            });
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    let invoice = cluster.on(0, async || acme().issue().await.unwrap()).await;
+    let page = cluster.app().get(format!("/invoices/{}", invoice.id)).await;
+    page.assert_ok()
+        .assert_header_contains("content-type", "text/html");
+    assert!(page.text().contains("<h1>Invoice</h1>"), "{}", page.text());
 }

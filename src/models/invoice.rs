@@ -1,7 +1,7 @@
 use std::fmt;
 
 use laravel::db::{self, Json};
-use laravel::model::{Changes, Draft, HasMany, Hooks, model};
+use laravel::model::{Changes, Draft, Hooks, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
 use laravel::time::civil::Date;
@@ -172,11 +172,6 @@ pub struct Invoice {
     pub pdf_path: Option<String>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
-
-    /// Its lines: `invoice.lines()` queries them; `.order_by(InvoiceLine::id)` puts them in
-    /// the order they were added, as the invoice shows them.
-    #[has_many]
-    pub lines: HasMany<InvoiceLine>,
 }
 
 impl Invoice {
@@ -250,6 +245,21 @@ impl Invoice {
         self.total.subtract(self.credited)
     }
 
+    /// Its lines, in the order they were added, as the invoice numbers them from 1: a query.
+    ///
+    /// ```no_run
+    /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
+    /// for line in invoice.lines().get().await? {
+    ///     println!("{} × {} at {}", line.quantity, line.description, line.unit_price);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub fn lines(&self) -> laravel::db::Builder<InvoiceLine> {
+        InvoiceLine::query()
+            .filter(InvoiceLine::invoice_id.eq(self.id))
+            .order_by(InvoiceLine::id)
+    }
+
     /// For a credit note, the invoice it corrects.
     ///
     /// ```no_run
@@ -299,12 +309,14 @@ impl Invoice {
         }
     }
 
-    /// The error for a step it can't take from where it is.
-    pub(crate) fn refuse(&self, action: &'static str, message: impl Into<String>) -> Error {
-        Error::Transition {
+    /// The error for a step it can't take from where it is: `message` in plain words, and
+    /// `hint`, what to do in code.
+    pub(crate) fn refuse(&self, action: &'static str, message: &str, hint: &str) -> Error {
+        Error::NotAllowed {
             invoice: self.name(),
             action,
-            message: message.into(),
+            message: message.to_owned(),
+            hint: hint.to_owned(),
         }
     }
 }
@@ -317,11 +329,11 @@ impl Hooks for Invoice {
             || invoice.get(Self::number).is_some_and(Option::is_some)
             || invoice.get(Self::sequence).is_some_and(Option::is_some);
         if issued {
-            return Err(Error::Transition {
+            return Err(Error::NotAllowed {
                 invoice: "An invoice".into(),
                 action: "created issued",
-                message: "make a draft with Invoice::make(), and issue() gives it its number"
-                    .into(),
+                message: "an invoice is made as a draft".into(),
+                hint: "make one with Invoice::make(), and issue() gives it its number".into(),
             }
             .into());
         }
@@ -345,7 +357,8 @@ impl Hooks for Invoice {
             return Err(self
                 .refuse(
                     "changed that way",
-                    "its status and number are issue()'s, mark_paid()'s and void()'s to set",
+                    "its status and number change only as it's issued, paid or voided",
+                    "issue(), mark_paid() and void() set them",
                 )
                 .into());
         }

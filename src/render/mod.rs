@@ -9,7 +9,7 @@ mod pdf;
 #[cfg(feature = "pdf")]
 use laravel::http::Download;
 use laravel::time::civil::Date;
-use laravel::view::{data, view};
+use laravel::view::{Html, data, view};
 use laravel_currency::Money;
 use serde::Serialize;
 
@@ -33,7 +33,7 @@ pub use mail::InvoiceMail;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct Document {
-    /// `Invoice` or `Credit note`.
+    /// `Invoice` or `Credit note`, or for a draft `Draft invoice`, so it's never taken for one.
     pub title: String,
     /// Its number, or `Draft 12`.
     pub number: String,
@@ -116,8 +116,13 @@ impl Invoice {
         } else {
             (self.subtotal, self.tax, self.total, self.taxes.0.clone())
         };
+        let title = if self.is_draft() {
+            format!("Draft {}", self.kind.to_string().to_lowercase())
+        } else {
+            self.kind.to_string()
+        };
         Ok(Document {
-            title: self.kind.to_string(),
+            title,
             number: self.name(),
             draft: self.is_draft(),
             status: self.status.to_string(),
@@ -156,19 +161,21 @@ impl Invoice {
         })
     }
 
-    /// The invoice as HTML, from the `invoices::invoice` view. Override it at
-    /// `resources/views/vendor/invoices/invoice.html`; it gets the [`Document`] as `invoice`.
+    /// The invoice as HTML, from the `invoices::invoice` view: a response, or
+    /// `.into_string()`. Override it at `resources/views/vendor/invoices/invoice.html`; it gets
+    /// the [`Document`] as `invoice`.
     ///
     /// ```no_run
-    /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-    /// let html = invoice.html().await?;
-    /// # Ok(()) }
+    /// use laravel::view::Html;
+    /// use laravel_invoices::Invoice;
+    ///
+    /// pub async fn show(invoice: Invoice) -> laravel::Result<Html> {
+    ///     invoice.html().await
+    /// }
     /// ```
-    pub async fn html(&self) -> laravel::Result<String> {
+    pub async fn html(&self) -> laravel::Result<Html> {
         let document = self.document().await?;
-        Ok(view("invoices::invoice", data! { invoice => document })
-            .render()?
-            .into_string())
+        view("invoices::invoice", data! { invoice => document }).render()
     }
 
     /// The invoice as a PDF. An issued invoice's is the one kept on `INVOICES_DISK` when it was
@@ -190,18 +197,19 @@ impl Invoice {
     }
 
     /// The PDF as a download named after the invoice, `INV-2026-00001.pdf`, for a route of your
-    /// own that has checked the user may see it, as Cashier's `downloadInvoice` is.
+    /// own, as Cashier's `downloadInvoice` is: `user.invoices().find_or_fail(id)` finds the
+    /// signed-in user's, or fails with a `404` for anyone else's.
     ///
     /// ```no_run
     /// use laravel::http::Download;
     /// use laravel::prelude::*;
-    /// use laravel_invoices::{HasInvoices, Invoice};
+    /// use laravel_invoices::HasInvoices;
     ///
-    /// # #[laravel::model::model] pub struct User { pub id: i64, pub name: String }
+    /// # #[laravel::model::model] pub struct User { pub id: u64, pub name: String }
     /// # impl HasInvoices for User {}
-    /// pub async fn download(Authenticated(user): Authenticated<User>, invoice: Invoice) -> laravel::Result<Download> {
-    ///     laravel::abort_unless(invoice.buyer_id == Some(user.id), 404)?;
-    ///     invoice.download().await
+    /// // GET /account/invoices/{invoice}
+    /// pub async fn download(Authenticated(user): Authenticated<User>, Params(id): Params<i64>) -> laravel::Result<Download> {
+    ///     user.invoices().find_or_fail(id).await?.download().await
     /// }
     /// ```
     #[cfg(feature = "pdf")]
@@ -278,6 +286,41 @@ fn document_line(
     }
 }
 
+/// Render the PDF the invoice `id` will have once it's numbered `number` and issued on `date`,
+/// and resolve the disk it'll be kept on, so an invoice whose PDF can't be made is refused before
+/// it takes a number. Its glyphs are the kept one's: a number differs only in digits.
+// ponytail: renders each invoice twice, here and once kept; keep this render if issuing gets slow.
+#[cfg(feature = "pdf")]
+pub(crate) async fn check(id: i64, number: String, date: Date) -> laravel::Result<()> {
+    let mut invoice = Invoice::find_or_fail(id).await?;
+    invoice.number = Some(number);
+    invoice.issue_date = Some(date);
+    pdf::render(&invoice.document().await?, &invoice).await?;
+    let (disk, _) = location(&invoice, &InvoicesConfig::current());
+    laravel::storage::disk(&disk).map_err(|error| {
+        crate::Error::config(
+            "INVOICES_DISK",
+            format!("is `{disk}`, which can't keep PDFs: {error}"),
+        )
+    })?;
+    Ok(())
+}
+
+/// The disk and path the PDF of `invoice` is kept at: `INVOICES_PATH/[organization/]NUMBER.pdf`
+/// on `INVOICES_DISK`.
+#[cfg(feature = "pdf")]
+fn location(invoice: &Invoice, config: &InvoicesConfig) -> (String, String) {
+    let disk = config
+        .disk
+        .clone()
+        .unwrap_or_else(|| laravel::config().filesystems.default.clone());
+    let mut path = config.path.trim_matches('/').to_owned();
+    if let Some(organization) = invoice.organization_id {
+        path.push_str(&format!("/{organization}"));
+    }
+    (disk, format!("{path}/{}", invoice.filename()))
+}
+
 /// Keep the PDF of the issued invoice `id` on `INVOICES_DISK`, once: rendered and written the
 /// first time, and read from there after. Two servers storing it at once write the same file,
 /// and the first to record it wins. A file already at the path that isn't this invoice's, as
@@ -291,19 +334,10 @@ pub(crate) async fn store(id: i64) -> laravel::Result<(String, String)> {
     }
     if invoice.is_draft() {
         return Err(invoice
-            .refuse("stored", "a draft's PDF isn't kept: issue() it first")
+            .refuse("kept", "a draft's PDF isn't kept", "issue() it first")
             .into());
     }
-    let config = InvoicesConfig::current();
-    let disk = config
-        .disk
-        .clone()
-        .unwrap_or_else(|| laravel::config().filesystems.default.clone());
-    let mut path = config.path.trim_matches('/').to_owned();
-    if let Some(organization) = invoice.organization_id {
-        path.push_str(&format!("/{organization}"));
-    }
-    let path = format!("{path}/{}", invoice.filename());
+    let (disk, path) = location(&invoice, &InvoicesConfig::current());
     let storage = laravel::storage::disk(&disk)?;
     let pdf = pdf::render(&invoice.document().await?, &invoice).await?;
     // A file already there is this invoice's, written by another server or before a crash,

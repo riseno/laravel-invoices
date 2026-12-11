@@ -60,3 +60,57 @@ async fn an_organization_sells_under_its_details_and_numbers_its_own_invoices() 
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_organizations_details_are_kept_or_the_setting_that_cant_be_one_is_named() {
+    let cluster = common::cluster_with(1, |builder, _| {
+        builder.with_providers(|providers| {
+            providers.add(OrganizationServiceProvider::<Account>::new());
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    cluster
+        .on(0, async || {
+            let owner = create!(Account { name: "Dana", email: "dana@example.com", password: "secret" }).await.unwrap();
+            let brand = |details: serde_json::Value| {
+                let owner = owner.user_id();
+                async move {
+                    let settings = json!({ "invoices": details });
+                    create!(Organization { name: "Nordlicht Media", owner_id: owner, settings }).await.unwrap()
+                }
+            };
+            let sell = |seller: &Organization| {
+                Invoice::make().seller(seller).buyer(Party::new("Customer")).line(Line::new("Plan", eur("10.00")))
+            };
+
+            // One street line as text, as every other detail is, is kept as the list of one...
+            let nordlicht = brand(json!({ "address": "Torstraße 9", "city": "Berlin", "country": "de", "tax_id": "DE987654321" })).await;
+            let invoice = sell(&nordlicht).issue().await.unwrap();
+            assert_eq!(invoice.seller.address, ["Torstraße 9"]);
+            assert_eq!(
+                (invoice.seller.city.as_deref(), invoice.seller.country.as_deref(), invoice.seller.tax_id.as_deref()),
+                (Some("Berlin"), Some("DE"), Some("DE987654321"))
+            );
+
+            // ...and any other shape is refused, naming the setting, before a number is taken...
+            for (details, setting, says) in [
+                (json!({ "address": 9 }), "settings.invoices.address", "give a street line, or a list of them, as text"),
+                (json!({ "address": ["Torstraße 9", 2] }), "settings.invoices.address", "give a street line"),
+                (json!({ "postcode": 10115 }), "settings.invoices.postcode", "is 10115: give it as text"),
+                (json!({ "adress": "Torstraße 9" }), "settings.invoices.adress", "isn't a detail an invoice shows"),
+                (json!({ "country": "Germany" }), "settings.invoices.country", "give the country's ISO 3166 code"),
+                (json!("Torstraße 9, Berlin"), "settings.invoices", "give an object"),
+            ] {
+                let organization = brand(details).await;
+                for refused in [sell(&organization).save().await.unwrap_err(), sell(&organization).issue().await.unwrap_err()] {
+                    assert!(refused.is_config(), "{refused}");
+                    let message = refused.to_string();
+                    assert!(message.starts_with(setting) && message.contains("Nordlicht Media") && message.contains(says), "{message}");
+                }
+            }
+            laravel_invoices::testing::assert_issued_times(1).await;
+            assert_eq!(Invoice::query().count().await.unwrap(), 1, "nothing was saved for the refused ones");
+        })
+        .await;
+}

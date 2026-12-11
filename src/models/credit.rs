@@ -14,8 +14,8 @@ use crate::{
 
 /// A credit note being made for an issued invoice, which [`Invoice::credit`] starts. Awaited
 /// alone, it gives back everything left of the invoice. [`quantity`](Self::quantity) gives back
-/// some of a line, at its share of the line's price, discount and taxes, and [`line`](Self::line)
-/// a line of its own, such as a goodwill credit. The credit note is issued in its own series,
+/// some of one of its lines, at its share of the line's price, discount and taxes, and
+/// [`line`](Self::line) a line of its own, such as a goodwill credit. The credit note is issued in its own series,
 /// `credit_note`, in the same transaction.
 ///
 /// An invoice is never credited more than its total, nor a line more than its quantity, on any
@@ -29,7 +29,8 @@ use crate::{
 ///
 /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
 /// let all = invoice.credit().await?;
-/// let returned = invoice.credit().quantity(1, 2).notes("Two returned").await?;
+/// let lines = invoice.lines().get().await?;
+/// let returned = invoice.credit().quantity(&lines[0], 2).notes("Two returned").await?;
 /// let goodwill = invoice
 ///     .credit()
 ///     .line(Line::new("Goodwill", Money::of("10.00", "EUR")?).tax(Tax::new("VAT", "20")))
@@ -39,7 +40,8 @@ use crate::{
 #[must_use = "a credit note does nothing until it's awaited"]
 pub struct CreditNote {
     invoice: Invoice,
-    quantities: Vec<(usize, String)>,
+    /// The lines asked for, by id and description, and how many of each.
+    quantities: Vec<(i64, String, String)>,
     /// Lines of its own, with their amounts when they were worked out elsewhere.
     lines: Vec<(Line, Option<Fixed>)>,
     notes: Option<String>,
@@ -67,16 +69,18 @@ impl Invoice {
 }
 
 impl CreditNote {
-    /// Give back `quantity` of the invoice's line `number`, counting from 1 as the invoice shows
-    /// them, at its share of the line.
+    /// Give back `quantity` of `line`, one of the invoice's [`lines`](Invoice::lines), at its
+    /// share of the line.
     ///
     /// ```no_run
     /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
-    /// let credit_note = invoice.credit().quantity(2, "0.5").await?;
+    /// let hosting = &invoice.lines().get().await?[1];
+    /// let credit_note = invoice.credit().quantity(hosting, "0.5").await?;
     /// # Ok(()) }
     /// ```
-    pub fn quantity(mut self, number: usize, quantity: impl Number) -> Self {
-        self.quantities.push((number, quantity.into_text()));
+    pub fn quantity(mut self, line: &InvoiceLine, quantity: impl Number) -> Self {
+        self.quantities
+            .push((line.id, line.description.clone(), quantity.into_text()));
         self
     }
 
@@ -129,6 +133,8 @@ impl CreditNote {
     }
 
     async fn issue(self) -> laravel::Result<Invoice> {
+        let series = InvoiceKind::CreditNote.series();
+        crate::numbering::prepare(series, self.invoice.organization_id).await?;
         let credit_note =
             db::transaction_with_attempts(ATTEMPTS, async |_| self.issue_in_transaction().await)
                 .await?;
@@ -144,18 +150,20 @@ impl CreditNote {
         let creditable = invoice.kind == InvoiceKind::Invoice
             && matches!(invoice.status, InvoiceStatus::Issued | InvoiceStatus::Paid);
         if !creditable {
-            let message = match (invoice.kind, invoice.status) {
-                (InvoiceKind::CreditNote, _) => {
-                    "a credit note isn't credited: issue an invoice for what it gave back too much"
-                }
-                (_, InvoiceStatus::Draft) => {
-                    "it's a draft: change it, or delete it, as it was never issued"
-                }
-                _ => "it's void, so there's nothing to give back",
+            let (message, hint) = match (invoice.kind, invoice.status) {
+                (InvoiceKind::CreditNote, _) => (
+                    "a credit note isn't credited",
+                    "issue an invoice for what it gave back too much",
+                ),
+                (_, InvoiceStatus::Draft) => (
+                    "it's a draft",
+                    "change it, or delete it, as it was never issued",
+                ),
+                _ => ("it's void, so there's nothing to give back", ""),
             };
-            return Err(invoice.refuse("credited", message).into());
+            return Err(invoice.refuse("credited", message, hint).into());
         }
-        let lines = invoice.lines().order_by(InvoiceLine::id).get().await?;
+        let lines = invoice.lines().get().await?;
         let credited = InvoiceLine::query()
             .filter(
                 InvoiceLine::credits_line_id
@@ -163,7 +171,7 @@ impl CreditNote {
             )
             .get()
             .await?;
-        let rounding = crate::InvoicesConfig::current().rounding()?;
+        let rounding = crate::InvoicesConfig::current().rounding;
         let mut pending = PendingInvoice::credit_note_of(&invoice);
         if let Some(notes) = &self.notes {
             pending = pending.notes(notes.clone());
@@ -173,43 +181,32 @@ impl CreditNote {
         }
 
         // A line asked for twice would be given back twice from what was left before...
-        for (at, (number, _)) in self.quantities.iter().enumerate() {
-            if self.quantities[..at]
-                .iter()
-                .any(|(asked, _)| asked == number)
-            {
+        for (at, (id, description, _)) in self.quantities.iter().enumerate() {
+            if self.quantities[..at].iter().any(|(asked, ..)| asked == id) {
                 return Err(over(
                     &invoice,
-                    format!("can't credit line {number} twice in one credit note: give its quantity once"),
+                    format!("can't credit `{description}` twice in one credit note: give its quantity once"),
                 )
                 .into());
             }
         }
 
         // Nothing asked for is everything left of every line...
-        let asked: Vec<(usize, Option<&str>)> =
-            if self.quantities.is_empty() && self.lines.is_empty() {
-                (1..=lines.len()).map(|number| (number, None)).collect()
-            } else {
-                self.quantities
-                    .iter()
-                    .map(|(number, quantity)| (*number, Some(quantity.as_str())))
-                    .collect()
-            };
+        let mut asked: Vec<(&InvoiceLine, Option<&str>)> = Vec::new();
+        if self.quantities.is_empty() && self.lines.is_empty() {
+            asked.extend(lines.iter().map(|line| (line, None)));
+        }
+        for (id, description, quantity) in &self.quantities {
+            let line = lines.iter().find(|line| line.id == *id).ok_or_else(|| {
+                over(
+                    &invoice,
+                    format!("has no line `{description}`: credit one of its own lines"),
+                )
+            })?;
+            asked.push((line, Some(quantity.as_str())));
+        }
         let mut any = !self.lines.is_empty();
-        for (number, quantity) in asked {
-            let line = number
-                .checked_sub(1)
-                .and_then(|at| lines.get(at))
-                .ok_or_else(|| {
-                    over(
-                        &invoice,
-                        format!(
-                            "has {} lines, so it has no line {number}: number them from 1",
-                            lines.len()
-                        ),
-                    )
-                })?;
+        for (line, quantity) in asked {
             let before: Vec<&InvoiceLine> = credited
                 .iter()
                 .filter(|credit| credit.credits_line_id == Some(line.id))
@@ -322,7 +319,17 @@ fn share(
             )
         })?,
     };
-    if asked <= Decimal::from(0) || asked > left {
+    if asked <= Decimal::from(0) {
+        return Err(over(
+            invoice,
+            format!(
+                "can't credit {} of `{}`: credit more than 0 of it",
+                asked.normalized(),
+                line.description
+            ),
+        ));
+    }
+    if asked > left {
         return Err(over(
             invoice,
             format!(

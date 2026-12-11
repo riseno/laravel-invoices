@@ -31,6 +31,15 @@ pub enum Reset {
     Never,
 }
 
+impl std::str::FromStr for Reset {
+    type Err = &'static str;
+
+    /// `yearly` or `never`, as `INVOICES_RESET` gives it.
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        crate::config::named(text).ok_or("give `yearly` or `never`")
+    }
+}
+
 /// How a series of documents is numbered: a pattern and when it starts again.
 ///
 /// A pattern has `{number}`, the count in its series, or `{number:5}` padded with zeros to five
@@ -217,19 +226,14 @@ pub(crate) struct Numbering {
 impl Numbering {
     /// The built-in series from `config`, and `custom` over them.
     pub(crate) fn new(config: &InvoicesConfig, custom: &BTreeMap<String, Series>) -> Self {
-        let reset = if config.reset.trim().eq_ignore_ascii_case("never") {
-            Reset::Never
-        } else {
-            Reset::Yearly
-        };
         let mut series = BTreeMap::from([
             (
                 InvoiceKind::Invoice.series().to_owned(),
-                Series::new(&config.number).reset(reset),
+                Series::new(&config.number).reset(config.reset),
             ),
             (
                 InvoiceKind::CreditNote.series().to_owned(),
-                Series::new(&config.credit_note_number).reset(reset),
+                Series::new(&config.credit_note_number).reset(config.reset),
             ),
         ]);
         series.extend(
@@ -241,16 +245,7 @@ impl Numbering {
     }
 
     /// Every series checked, for the boot check.
-    pub(crate) fn check(&self, config: &InvoicesConfig) -> Result<(), Error> {
-        if !matches!(
-            config.reset.trim().to_lowercase().as_str(),
-            "yearly" | "never"
-        ) {
-            return Err(Error::config(
-                "INVOICES_RESET",
-                format!("is `{}`: give `yearly` or `never`", config.reset),
-            ));
-        }
+    pub(crate) fn check(&self) -> Result<(), Error> {
         let setting = |name: &str| match name {
             "invoice" => "INVOICES_NUMBER".to_owned(),
             "credit_note" => "INVOICES_CREDIT_NOTE_NUMBER".to_owned(),
@@ -307,6 +302,56 @@ pub(crate) struct Taken {
     pub number: String,
 }
 
+/// The counter row of the series `name` for `organization` in `period`.
+fn counter(name: &str, organization: i64, period: &str) -> db::Builder {
+    db::table(COUNTERS).filter(
+        col("series").eq(name) & col("organization_id").eq(organization) & col("period").eq(period),
+    )
+}
+
+/// Make the counter row of the series `name` for `organization` and today's period, at 0, if
+/// there's none, before the issuing transaction starts. Servers issuing the first number of a
+/// period at once then find the row and take turns on its lock, where each inserting it would
+/// deadlock on MySQL, on the gap that each one's update of no row locked. It commits at once, so
+/// a checkout that rolls back doesn't take the row with it; inside a transaction of the
+/// application's, it makes nothing, and [`take`] makes the row as before.
+pub(crate) async fn prepare(name: &str, organization: Option<i64>) -> laravel::Result<()> {
+    let numbering = laravel::resolve::<Numbering>().await?;
+    // A series that isn't one fails the issue, which says why...
+    let Ok(series) = numbering.get(name) else {
+        return Ok(());
+    };
+    let today = laravel::now()
+        .with_time_zone(InvoicesConfig::current().timezone()?)
+        .date();
+    let (organization, period) = (organization.unwrap_or(0), series.period(today));
+    if counter(name, organization, &period).exists().await? {
+        return Ok(());
+    }
+    let now = laravel::now().timestamp();
+    // A transaction of its own, tried again should MySQL make it a deadlock's victim; inside one
+    // of the application's, which may roll the row back, take() makes it...
+    db::transaction_with_attempts(crate::models::ATTEMPTS, async |transaction| {
+        if transaction.level() > 1 {
+            return Ok(0);
+        }
+        db::table(COUNTERS)
+            .insert_or_ignore(values! {
+                series: name,
+                organization_id: organization,
+                period: period.as_str(),
+                number: 0,
+                // Before any issue date, so the first issue's date is its own...
+                last_issued_on: laravel::time::civil::date(1970, 1, 1),
+                created_at: now,
+                updated_at: now,
+            })
+            .await
+    })
+    .await?;
+    Ok(())
+}
+
 /// Take the next number of `series` for `organization` on `today`, in the caller's transaction.
 pub(crate) async fn take(
     name: &str,
@@ -316,13 +361,7 @@ pub(crate) async fn take(
 ) -> laravel::Result<Taken> {
     let period = series.period(today);
     let organization = organization.unwrap_or(0);
-    let row = || {
-        db::table(COUNTERS).filter(
-            col("series").eq(name)
-                & col("organization_id").eq(organization)
-                & col("period").eq(period.as_str()),
-        )
-    };
+    let row = || counter(name, organization, &period);
     // The update that takes the number, and the row's lock until the transaction ends. A
     // server's date that's behind the series' last date is the series' last date...
     let now = laravel::now().timestamp();
