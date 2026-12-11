@@ -9,10 +9,12 @@ use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, Ticket}
 
 use crate::models::Fixed;
 use crate::models::totals::{self, ToPrice};
-use crate::{Error, Invoice, InvoiceKind, Line, PendingInvoice, Tax, TaxRounding};
+use crate::{Error, Invoice, InvoiceKind, InvoiceLine, Line, PendingInvoice, Tax, TaxRounding};
 
 /// The table an invoice made from an order names as its source.
 const ORDERS: &str = "ticketing_orders";
+/// The table a credit note made from a refund names as its source.
+const REFUNDS: &str = "ticketing_refunds";
 
 /// An order's line as an invoice's, with what it came to, and what a refund shares out by.
 struct Mapped {
@@ -38,7 +40,7 @@ impl Invoice {
     /// ```
     ///
     /// An order that wasn't paid is refused with [`Error::Incomplete`], and one invoiced
-    /// already with [`Error::Transition`].
+    /// already with [`Error::Transition`], on any number of servers: an order has one invoice.
     pub async fn for_order(order: &Order) -> laravel::Result<PendingInvoice> {
         let name = format!("Order {}", order.id);
         if !matches!(
@@ -119,7 +121,9 @@ impl Invoice {
             .await
     }
 
-    /// A credit note for a laravel-ticketing refund of the order this invoice was made for: it
+    /// A credit note for a laravel-ticketing refund of the order this invoice was made for, and
+    /// the only one: a second for the same refund fails with [`Error::Transition`], on any
+    /// number of servers, so a listener that runs twice credits it once. It
     /// gives back exactly the refund's `amount`, with its `tax`, shared over the invoice's
     /// lines as the refund's tickets, fees and taxes were: the refund's tax over the lines'
     /// taxes, its fees over the fees, and the rest over the tickets. A refund of tickets leaves
@@ -149,6 +153,18 @@ impl Invoice {
                 )
                 .into());
         }
+        let credited = Self::query()
+            .filter(Self::source_type.eq(REFUNDS) & Self::source_id.eq(refund.id))
+            .first()
+            .await?;
+        if let Some(credit_note) = credited {
+            return Err(credit_note
+                .refuse(
+                    "made again",
+                    format!("it's refund {}'s credit note already", refund.id),
+                )
+                .into());
+        }
         let order = Order::find_or_fail(refund.order_id).await?;
         let mapped = map(&order).await?;
         let tickets = refund.tickets().get().await?;
@@ -167,8 +183,13 @@ impl Invoice {
         };
         let mut credit = self
             .credit()
-            .notes(format!("Refund of order {}: {}", order.id, refund.reason));
-        for (line, fixed) in shares(&mapped, of, refund, &tickets)? {
+            .notes(format!("Refund of order {}: {}", order.id, refund.reason))
+            .source(REFUNDS, refund.id);
+        let ids: Vec<i64> = (self.lines().order_by(InvoiceLine::id).get().await?)
+            .iter()
+            .map(|line| line.id)
+            .collect();
+        for (line, fixed) in shares(&mapped, &ids, of, refund, &tickets)? {
             credit = credit.fixed_line(line, fixed);
         }
         credit.await
@@ -241,9 +262,11 @@ async fn map(order: &Order) -> laravel::Result<Vec<Mapped>> {
 /// taxes, its fees over their fees, and what's left over their tickets, each by largest
 /// remainder, so they come to the refund exactly. A part none of whose lines it's of, as
 /// ticketing's totals of what's left can give after money alone, is shared over every line of
-/// its kind.
+/// its kind. Tickets given back count against their line of the invoice, `ids` in its order, as
+/// a credit of some of the line would, so a credit of the line after it gives back only the rest.
 fn shares(
     mapped: &[Mapped],
+    ids: &[i64],
     of: impl Fn(&Mapped) -> bool,
     refund: &Refund,
     tickets: &[Ticket],
@@ -318,18 +341,18 @@ fn shares(
             .filter(|ticket| line.seat_id.is_none() || ticket.seat_id == line.seat_id)
             .count();
         // Tickets by how many went back; fees and money alone as one of their share...
-        let mut credit = Line {
+        let back = (count > 0 && line.fee.is_none()).then_some(count);
+        let credit = Line {
             discount: None,
             ..line.line.clone()
         };
-        credit = if count == 0 || line.fee.is_some() {
-            Line {
+        let credit = match back {
+            Some(count) => credit.quantity(count),
+            None => Line {
                 unit_price: amounts[at],
                 ..credit
             }
-            .quantity(1)
-        } else {
-            credit.quantity(count)
+            .quantity(1),
         };
         lines.push((
             credit,
@@ -337,7 +360,7 @@ fn shares(
                 amount: amounts[at],
                 discount: Money::zero(refund.amount.currency)?,
                 taxes: line_taxes,
-                credits_line_id: None,
+                credits_line_id: back.and(ids.get(at).copied()),
             },
         ));
     }

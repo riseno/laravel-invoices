@@ -43,6 +43,8 @@ pub struct CreditNote {
     /// Lines of its own, with their amounts when they were worked out elsewhere.
     lines: Vec<(Line, Option<Fixed>)>,
     notes: Option<String>,
+    /// The record it's made from, such as a laravel-ticketing refund.
+    source: Option<(&'static str, i64)>,
 }
 
 impl Invoice {
@@ -59,6 +61,7 @@ impl Invoice {
             quantities: Vec::new(),
             lines: Vec::new(),
             notes: None,
+            source: None,
         }
     }
 }
@@ -115,6 +118,16 @@ impl CreditNote {
         self
     }
 
+    /// The record it's made from, of which it's the only one.
+    #[cfg_attr(
+        not(feature = "ticketing"),
+        allow(dead_code, reason = "only the ticketing feature gives one")
+    )]
+    pub(crate) fn source(mut self, table: &'static str, id: i64) -> Self {
+        self.source = Some((table, id));
+        self
+    }
+
     async fn issue(self) -> laravel::Result<Invoice> {
         let credit_note =
             db::transaction_with_attempts(ATTEMPTS, async |_| self.issue_in_transaction().await)
@@ -126,13 +139,8 @@ impl CreditNote {
     async fn issue_in_transaction(&self) -> laravel::Result<Invoice> {
         let id = self.invoice.id;
         // The invoice's row first, so credits of one invoice take turns and each sees the
-        // credit notes before it. The update changes nothing, and MySQL counts no row for it,
-        // but it takes the row's lock on every database...
-        Invoice::query()
-            .filter(Invoice::id.eq(id))
-            .update_values(db::values! { credited_amount: db::col("credited_amount") })
-            .await?;
-        let invoice = Invoice::find_or_fail(id).await?;
+        // credit notes before it...
+        let invoice = Invoice::locked(id).await?;
         let creditable = invoice.kind == InvoiceKind::Invoice
             && matches!(invoice.status, InvoiceStatus::Issued | InvoiceStatus::Paid);
         if !creditable {
@@ -159,6 +167,23 @@ impl CreditNote {
         let mut pending = PendingInvoice::credit_note_of(&invoice);
         if let Some(notes) = &self.notes {
             pending = pending.notes(notes.clone());
+        }
+        if let Some((table, id)) = self.source {
+            pending = pending.source(table, id);
+        }
+
+        // A line asked for twice would be given back twice from what was left before...
+        for (at, (number, _)) in self.quantities.iter().enumerate() {
+            if self.quantities[..at]
+                .iter()
+                .any(|(asked, _)| asked == number)
+            {
+                return Err(over(
+                    &invoice,
+                    format!("can't credit line {number} twice in one credit note: give its quantity once"),
+                )
+                .into());
+            }
         }
 
         // Nothing asked for is everything left of every line...
@@ -210,7 +235,17 @@ impl CreditNote {
         }
 
         let draft = pending.insert().await?;
-        let credit_note = lifecycle::issue(draft.id).await?;
+        let credit_note = lifecycle::issue(draft.id, InvoiceKind::CreditNote).await?;
+        if !credit_note.total.is_positive() {
+            return Err(over(
+                &invoice,
+                format!(
+                    "can't be credited {}: a credit note gives money back, so charge for more with an invoice",
+                    credit_note.total
+                ),
+            )
+            .into());
+        }
         let after = invoice
             .credited
             .add(credit_note.total)

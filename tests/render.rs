@@ -4,7 +4,6 @@
 mod common;
 
 use common::{Cluster, application, cluster, cluster_with, eur, vat};
-use laravel::http::middleware::ValidateSignature;
 use laravel::mail;
 use laravel::testing::prelude::*;
 use laravel::time::ToSpan;
@@ -198,7 +197,8 @@ async fn the_download_route_takes_a_signed_link_only() {
     response
         .assert_ok()
         .assert_download("INV-2026-00001.pdf")
-        .assert_header("content-type", "application/pdf");
+        .assert_header("content-type", "application/pdf")
+        .assert_header("cache-control", "private, no-store");
     assert!(response.text().starts_with("%PDF-"));
 
     app.travel(8.days());
@@ -237,15 +237,14 @@ async fn the_download_route_is_at_the_path_the_settings_give_or_the_applications
         .await
         .assert_not_found();
 
-    // No route of the package's, and the application's own to its handler, signed as before...
+    // No route of the package's, and the application's own to its handler, signed as before,
+    // which checks the signature itself, without ValidateSignature in front of it...
     let own = cluster_with(1, |builder, _| {
         builder
             .with_env("INVOICES_DOWNLOAD_ROUTE", "false")
             .with_routing(|routing, _| {
                 routing.routes(|route| {
-                    route
-                        .get("/account/invoices/{invoice}", laravel_invoices::download)
-                        .middleware(ValidateSignature);
+                    route.get("/account/invoices/{invoice}", laravel_invoices::download);
                 });
             })
     })
@@ -262,9 +261,15 @@ async fn the_download_route_is_at_the_path_the_settings_give_or_the_applications
         .await
         .assert_ok()
         .assert_download("INV-2026-00001.pdf");
+    app.get(format!("/account/invoices/{}", invoice.id))
+        .await
+        .assert_forbidden();
     app.get(format!("/invoices/{}/download", invoice.id))
         .await
         .assert_not_found();
+    app.get(format!("{link}&utm_source=newsletter"))
+        .await
+        .assert_forbidden();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -338,4 +343,141 @@ async fn money_is_shown_in_the_locale_the_settings_name() {
             assert_eq!(document.lines[0].unit_price, "1.200,00\u{a0}€");
         })
         .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_buyers_and_sellers_write_is_text_in_the_html_the_pdf_and_the_email() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let invoice = Invoice::make()
+                .seller(Party::new("Evil\r\nBcc: everyone@evil.example"))
+                .buyer(Party::new("<script>alert(1)</script>").address("#read(\"/etc/passwd\")"))
+                .line(Line::new(
+                    "#image(\"https://evil.example/x.png\") *bold* $x$",
+                    eur("10.00"),
+                ))
+                .notes("{{ 7*7 }} #panic(\"boom\")")
+                .issue()
+                .await
+                .unwrap();
+            let html = invoice.html().await.unwrap();
+            assert!(
+                !html.contains("<script>") && html.contains("&lt;script&gt;alert(1)"),
+                "{html}"
+            );
+            assert!(html.contains("{{ 7*7 }}"), "{html}");
+            let text = text(&invoice.pdf().await.unwrap());
+            for shown in ["#read(", "/etc/passwd", "#image(", "*bold*", "#panic("] {
+                assert!(text.contains(shown), "the PDF doesn't show {shown}: {text}");
+            }
+
+            // ...and a name's line break is a space in the subject, not a header of its own...
+            let mail = mail::fake();
+            mail::to("compta@acme.example")
+                .send(InvoiceMail::new(&invoice).await.unwrap())
+                .await
+                .unwrap();
+            mail.assert_sent_where::<InvoiceMail>(|sent| {
+                sent.subject() == "Invoice INV-2026-00001 from Evil Bcc: everyone@evil.example"
+                    && sent
+                        .html()
+                        .is_some_and(|html| html.contains("&lt;script&gt;"))
+            });
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_at_an_invoices_path_that_isnt_its_pdf_is_never_served_or_written_over() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let first = acme().issue().await.unwrap();
+            let kept = first.pdf().await.unwrap();
+            // Kept, then a crash before it was recorded: the same bytes, used as they are...
+            Invoice::query()
+                .filter(Invoice::id.eq(first.id))
+                .update()
+                .pdf_path(None::<String>)
+                .pdf_disk(None::<String>)
+                .await
+                .unwrap();
+            let first = Invoice::find_or_fail(first.id).await.unwrap();
+            assert_eq!(first.pdf().await.unwrap(), kept);
+
+            // ...but restored to a backup from before it, the database gives its number to
+            // another buyer, whose invoice never shows the first one's PDF...
+            for table in ["invoice_lines", "invoices", "invoice_counters"] {
+                laravel::db::table(table).delete().await.unwrap();
+            }
+            let second = Invoice::make()
+                .buyer(Party::new("Another buyer"))
+                .line(Line::new("Design", eur("1.00")))
+                .issue()
+                .await
+                .unwrap();
+            assert_eq!(second.number.as_deref(), Some("INV-2026-00001"));
+            let refused = second.pdf().await.unwrap_err().to_string();
+            assert!(
+                refused.contains("INVOICES_PATH has invoices/INV-2026-00001.pdf on the disk `invoices` already, and it's another document's"),
+                "{refused}"
+            );
+            assert!(InvoiceMail::new(&second).await.is_err());
+        })
+        .await;
+    let file = std::fs::read(cluster.files.join("invoices/INV-2026-00001.pdf")).unwrap();
+    assert!(text(&file).contains("Acme SARL"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_name_no_font_has_is_named_and_shown_with_the_applications_fonts() {
+    let cluster = one().await;
+    let invoice = cluster
+        .on(0, async || {
+            let invoice = Invoice::make()
+                .buyer(Party::new("张伟"))
+                .line(Line::new("Design\u{7}\u{1b}[31m", eur("1.00")))
+                .notes("Paid\tin full.\nThank you.")
+                .issue()
+                .await
+                .unwrap();
+            let refused = invoice.pdf().await.unwrap_err().to_string();
+            assert!(
+                refused.contains("no font has `伟` (U+4F1F), `张` (U+5F20)")
+                    && refused.contains("to resources/fonts"),
+                "{refused}"
+            );
+            invoice
+        })
+        .await;
+
+    let base = std::env::temp_dir().join(format!("invoices-fonts-{}", std::process::id()));
+    std::fs::create_dir_all(base.join("resources/fonts")).unwrap();
+    std::fs::copy(
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fonts/test-glyphs.ttf"),
+        base.join("resources/fonts/test-glyphs.ttf"),
+    )
+    .unwrap();
+    let app = application(&cluster.url, &cluster.files)
+        .for_testing(&base)
+        .with_providers(|providers| {
+            providers.add(InvoicesServiceProvider::new());
+        })
+        .create();
+    app.scope(async || {
+        let pdf = Invoice::find_or_fail(invoice.id)
+            .await
+            .unwrap()
+            .pdf()
+            .await
+            .unwrap();
+        let text = text(&pdf);
+        assert!(
+            text.contains("张伟") && text.contains("Design[31m"),
+            "{text}"
+        );
+    })
+    .await;
+    std::fs::remove_dir_all(&base).unwrap();
 }

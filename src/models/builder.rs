@@ -1,6 +1,6 @@
 use laravel::db::{self, Json};
 use laravel::time::civil::Date;
-use laravel_currency::{Currency, Money};
+use laravel_currency::{Currency, Money, Rounding};
 
 use crate::config::InvoicesConfig;
 use crate::models::totals::{self, Priced, ToPrice};
@@ -127,11 +127,7 @@ impl PendingInvoice {
         self
     }
 
-    /// The record it's made from, such as a laravel-ticketing order.
-    #[cfg_attr(
-        not(feature = "ticketing"),
-        allow(dead_code, reason = "only the ticketing feature sets it")
-    )]
+    /// The record it's made from, such as a laravel-ticketing order, of which it's the only one.
     pub(crate) fn source(mut self, table: &str, id: i64) -> Self {
         self.source = Some((table.to_owned(), id));
         self
@@ -229,7 +225,6 @@ impl PendingInvoice {
             )),
             currency: Some(invoice.currency()),
             credited_invoice: Some(invoice.id),
-            source: invoice.source_type.clone().zip(invoice.source_id),
             ..Self::default()
         }
     }
@@ -259,7 +254,7 @@ impl PendingInvoice {
         let invoice =
             db::transaction_with_attempts(crate::models::lifecycle::ATTEMPTS, async |_| {
                 let draft = self.clone().insert().await?;
-                crate::models::lifecycle::issue(draft.id).await
+                crate::models::lifecycle::issue(draft.id, self.kind).await
             })
             .await?;
         crate::models::lifecycle::after_issue(&invoice).await?;
@@ -283,6 +278,7 @@ impl PendingInvoice {
         };
         let zero = Money::zero(currency).map_err(Error::from)?;
         let (buyer, model) = self.buyer.unwrap_or_default();
+        let source = self.source.clone();
         let invoice = Invoice::create()
             .kind(self.kind)
             .series(self.series.unwrap_or_else(|| self.kind.series().to_owned()))
@@ -304,7 +300,18 @@ impl PendingInvoice {
             .total(zero)
             .credited(zero)
             .taxes(Json(Vec::new()))
-            .await?;
+            .await
+            .map_err(|error| match source {
+                // Another server made this record's document at the same moment...
+                Some((table, id)) if db::is_unique_violation(&error) => Error::Transition {
+                    invoice: format!("{table} {id}"),
+                    action: "given a second document",
+                    message: "another server made its document at the same time: use that one"
+                        .into(),
+                }
+                .into(),
+                _ => error,
+            })?;
         for (line, fixed) in self.lines {
             add(&invoice, line, fixed, &config).await?;
         }
@@ -343,6 +350,7 @@ impl Invoice {
         config: &InvoicesConfig,
     ) -> laravel::Result<(Vec<InvoiceLine>, Priced)> {
         let lines = self.lines().order_by(InvoiceLine::id).get().await?;
+        let lines = derive(lines, config.rounding()?)?;
         let priced = price(self, &lines, config)?;
         Ok((lines, priced))
     }
@@ -449,10 +457,25 @@ pub(crate) fn price(
 
 /// Write `invoice`'s lines and totals as they're priced now.
 pub(crate) async fn reprice(invoice: &Invoice, config: &InvoicesConfig) -> laravel::Result<Priced> {
-    let lines = invoice.lines().order_by(InvoiceLine::id).get().await?;
-    let priced = price(invoice, &lines, config)?;
+    let (lines, priced) = invoice.priced(config).await?;
     write(invoice, &lines, &priced).await?;
     Ok(priced)
+}
+
+/// `lines` as their own fields price them: a fixed line's amounts as given, and any other's
+/// worked out again from its quantity, unit price and discount, as a draft's line may have been
+/// changed through the model since it was added.
+pub(crate) fn derive(
+    mut lines: Vec<InvoiceLine>,
+    rounding: Rounding,
+) -> Result<Vec<InvoiceLine>, Error> {
+    for line in lines.iter_mut().filter(|line| !line.fixed) {
+        let given = line.to_line();
+        given.check()?;
+        line.discount = given.discount_amount(rounding)?;
+        line.amount = given.amount(rounding)?;
+    }
+    Ok(lines)
 }
 
 /// Store what `priced` says `lines` and `invoice` come to, past the hooks, which only refuse it
@@ -466,6 +489,8 @@ pub(crate) async fn write(
         InvoiceLine::query()
             .filter(InvoiceLine::id.eq(line.id))
             .update()
+            .discount(line.discount)
+            .amount(line.amount)
             .net(priced.net)
             .tax(priced.tax)
             .total(priced.total)

@@ -344,9 +344,123 @@ async fn a_bundle_is_a_line_a_ticket_type_its_taxed_fee_one_tax_a_rate_and_money
             for refund in [&goodwill, &back, &rest, &fee] {
                 let credit = invoice.credit_refund(refund).await.unwrap();
                 assert_eq!((credit.total, credit.tax), (refund.amount, refund.tax));
+                // ...tickets given back count against their line, as a credit of it would...
+                if refund.id == back.id {
+                    let again = invoice.credit().quantity(2, 2).await.unwrap_err();
+                    assert!(
+                        again
+                            .to_string()
+                            .contains("has 1 of `Weekend: Parking` left"),
+                        "{again}"
+                    );
+                }
             }
             let invoice = Invoice::find_or_fail(invoice.id).await.unwrap();
             assert_eq!(invoice.credited, invoice.total);
+        })
+        .await;
+}
+
+/// What `work` made of `order`, run on four servers twice each at once, as a listener delivered
+/// more than once is; each run that made nothing was refused with `Error::Transition`.
+async fn at_once<F>(
+    cluster: &Cluster,
+    order: &Order,
+    work: impl Fn(Order) -> F + Clone + Send + Sync + 'static,
+) -> Vec<Invoice>
+where
+    F: Future<Output = laravel::Result<Invoice>> + Send,
+{
+    let tasks: Vec<_> = (0..8)
+        .map(|i| {
+            let (app, order, work) = (cluster.apps[i % 4].clone(), order.clone(), work.clone());
+            tokio::spawn(async move { app.scope(async || work(order).await).await })
+        })
+        .collect();
+    let mut made = Vec::new();
+    for task in tasks {
+        match task.await.unwrap() {
+            Ok(document) => made.push(document),
+            Err(refused) => assert!(
+                matches!(
+                    Error::from_laravel(&refused),
+                    Some(Error::Transition { .. })
+                ),
+                "{refused}"
+            ),
+        }
+    }
+    made
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_order_is_invoiced_once_and_a_refund_credited_once_however_often_and_wherever_asked() {
+    let cluster = common::cluster_with(4, |builder, _| {
+        builder.with_providers(|providers| {
+            providers.add(TicketingServiceProvider::new());
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    let order = cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            concert
+                .tax_rates()
+                .create()
+                .name("VAT")
+                .percent(20)
+                .await
+                .unwrap();
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("General admission")
+                .capacity(100)
+                .price(eur("49.00"))
+                .await
+                .unwrap();
+            let paid = ga.hold(3).for_user(&taylor).await.unwrap();
+            let paid = paid.pay(Payment::offline("cash")).await.unwrap();
+            let order = paid.order().clone();
+            paid.issue().await.unwrap();
+            order
+        })
+        .await;
+    // OrderPaid's listener, delivered at least once, run on every server at once...
+    let invoices = at_once(&cluster, &order, |order| async move {
+        Invoice::for_order(&order)
+            .await?
+            .buyer(Party::new("Taylor"))
+            .issue()
+            .await
+    })
+    .await;
+    assert_eq!(invoices.len(), 1);
+
+    // ...and RefundIssued's the same way, then once more later...
+    cluster
+        .on(0, async || {
+            let tickets = order.tickets().get().await.unwrap();
+            order.refund().tickets(&tickets[..1]).await.unwrap();
+        })
+        .await;
+    let credit_notes = at_once(&cluster, &order, |order| async move {
+        let refund = order.refunds().first().await?.expect("the refund");
+        let invoice = Invoice::of_order(&order).await?.expect("its invoice");
+        invoice.credit_refund(&refund).await
+    })
+    .await;
+    assert_eq!(credit_notes.len(), 1);
+    cluster
+        .on(0, async || {
+            let refund = order.refunds().first().await.unwrap().unwrap();
+            let again = invoices[0].credit_refund(&refund).await.unwrap_err();
+            assert!(again.to_string().contains("already"), "{again}");
+            assert_eq!(credit_notes[0].source_id, Some(refund.id));
+            let invoice = Invoice::find_or_fail(invoices[0].id).await.unwrap();
+            assert_eq!(invoice.credited, refund.amount);
         })
         .await;
 }

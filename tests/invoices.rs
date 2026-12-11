@@ -839,3 +839,264 @@ async fn a_buyer_model_keeps_its_details_and_finds_its_invoices() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_loaded_before_it_was_issued_never_changes_or_deletes_the_invoice() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let mut draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Design", eur("800.00")))
+                .save()
+                .await
+                .unwrap();
+            let invoice = draft.issue().await.unwrap();
+            let refused = update!(draft { notes: "changed" }).await.unwrap_err();
+            assert!(matches!(error(&refused), Error::Issued { .. }), "{refused}");
+            let refused = draft.clone().delete().await.unwrap_err();
+            assert!(matches!(error(&refused), Error::Issued { .. }), "{refused}");
+            let fresh = Invoice::find_or_fail(invoice.id).await.unwrap();
+            assert_eq!((fresh.notes, fresh.status), (None, InvoiceStatus::Issued));
+
+            // ...nor does a line of it move to a draft, taking it off the invoice...
+            let other = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Other", eur("1.00")))
+                .save()
+                .await
+                .unwrap();
+            let mut line = invoice.lines().first().await.unwrap().unwrap();
+            let refused = update!(line {
+                invoice_id: other.id
+            })
+            .await
+            .unwrap_err();
+            assert!(matches!(error(&refused), Error::Issued { .. }), "{refused}");
+            assert_eq!(invoice.lines().count().await.unwrap(), 1);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_a_draft_row_says_of_credits_payments_and_its_pdf_never_reaches_its_invoice() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let first = consulting(&user("Taylor").await).await;
+
+            // A draft whose row was written to say it's credited below nothing, paid, and kept
+            // as the first invoice's PDF...
+            let mut draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Design", eur("100.00")))
+                .save()
+                .await
+                .unwrap();
+            update!(draft {
+                credited: eur("-1000.00"),
+                paid_at: Some(laravel::now().timestamp()),
+                pdf_disk: Some("invoices".to_owned()),
+                pdf_path: Some("invoices/INV-2026-00001.pdf".to_owned()),
+            })
+            .await
+            .unwrap();
+            let invoice = draft.issue().await.unwrap();
+            assert_eq!(
+                (invoice.credited, invoice.paid_at, invoice.status),
+                (eur("0.00"), None, InvoiceStatus::Issued)
+            );
+            assert_ne!(invoice.pdf().await.unwrap(), first.pdf().await.unwrap());
+            let over = invoice
+                .credit()
+                .line(Line::new("Goodwill", eur("1100.00")))
+                .await
+                .unwrap_err();
+            assert!(matches!(error(&over), Error::OverCredit { .. }), "{over}");
+
+            // ...and a credit note made as a draft row, past credit(), isn't issued...
+            let made = Invoice::create()
+                .kind(InvoiceKind::CreditNote)
+                .series("credit_note")
+                .credited_invoice_id(Some(first.id))
+                .buyer(first.buyer.clone())
+                .seller(first.seller.clone())
+                .subtotal(eur("0"))
+                .tax(eur("0"))
+                .total(eur("0"))
+                .credited(eur("0"))
+                .taxes(laravel::db::Json(Vec::new()))
+                .await
+                .unwrap();
+            made.add_line(Line::new("Everything", eur("4579.20")))
+                .await
+                .unwrap();
+            let refused = Invoice::find_or_fail(made.id)
+                .await
+                .unwrap()
+                .issue()
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error(&refused), Error::Transition { .. }),
+                "{refused}"
+            );
+            let all = first.credit().await.unwrap();
+            assert_eq!(all.total, first.total);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_line_changed_through_the_model_is_priced_again_when_issued() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Consulting", eur("100.00")).tax(vat("20")))
+                .save()
+                .await
+                .unwrap();
+            let mut line = draft.lines().first().await.unwrap().unwrap();
+            update!(line { quantity: "3" }).await.unwrap();
+            let invoice = Invoice::find_or_fail(draft.id)
+                .await
+                .unwrap()
+                .issue()
+                .await
+                .unwrap();
+            let line = invoice.lines().first().await.unwrap().unwrap();
+            assert_eq!((line.quantity.as_str(), line.amount), ("3", eur("300.00")));
+            assert_eq!(invoice.total, eur("360.00"));
+
+            // A line's amounts are the package's to give, as a credit's or an order's are...
+            let draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Consulting", eur("100.00")).tax(vat("20")))
+                .save()
+                .await
+                .unwrap();
+            let mut line = draft.lines().first().await.unwrap().unwrap();
+            let refused = update!(line { fixed: true }).await.unwrap_err();
+            assert!(
+                matches!(error(&refused), Error::InvalidLine { .. }),
+                "{refused}"
+            );
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_credit_note_names_a_line_once_and_never_comes_to_nothing_or_less() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let invoice = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(
+                    Line::new("Consulting", eur("100.00"))
+                        .quantity(5)
+                        .tax(vat("20")),
+                )
+                .line(Line::new("Books", eur("1000.00")).tax(Tax::new("VAT", "5.5")))
+                .issue()
+                .await
+                .unwrap();
+            for twice in [
+                invoice.credit().quantity(1, 3).quantity(1, 3),
+                invoice.credit().quantity(1, 5).quantity(1, 5),
+            ] {
+                let refused = twice.await.unwrap_err();
+                assert!(
+                    matches!(error(&refused), Error::OverCredit { .. }),
+                    "{refused}"
+                );
+            }
+            for below in [
+                Line::new("Rebooking fee", eur("-50.00")),
+                Line::new("Rebooking fee", eur("50.00")).quantity(-1),
+                Line::new("Nothing", eur("0.00")),
+            ] {
+                let refused = invoice.credit().line(below).await.unwrap_err();
+                assert!(
+                    matches!(
+                        error(&refused),
+                        Error::InvalidLine { .. } | Error::OverCredit { .. }
+                    ),
+                    "{refused}"
+                );
+            }
+            let invoice = Invoice::find_or_fail(invoice.id).await.unwrap();
+            assert_eq!(invoice.credited, eur("0.00"));
+            assert_eq!(invoice.credit_notes().count().await.unwrap(), 0);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_line_takes_no_discount_past_its_price_or_below_nothing_and_no_price_below_nothing() {
+    for refused in [
+        Line::new("Design", eur("10.00")).discount(eur("50.00")),
+        Line::new("Design", eur("10.00")).discount(eur("-5.00")),
+        Line::new("Design", eur("-10.00")),
+        Line::new("Deposit", eur("10.00"))
+            .quantity(-1)
+            .discount(eur("1.00")),
+    ] {
+        assert!(
+            matches!(refused.check(), Err(Error::InvalidLine { .. })),
+            "{refused:?}"
+        );
+    }
+    Line::new("Deposit paid", eur("10.00"))
+        .quantity(-1)
+        .check()
+        .unwrap();
+    Line::new("Design", eur("10.00"))
+        .discount(eur("10.00"))
+        .check()
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_series_that_would_give_one_number_twice_stop_the_application() {
+    for (series, pattern) in [
+        ("pos", "INV-{year}-{number:5}"),
+        ("pos", "INV-{year}-{number:6}"),
+        ("credit_note", "INV-{year}-{number}"),
+    ] {
+        let refused = common::application("sqlite::memory:", &std::env::temp_dir())
+            .with_providers(move |providers| {
+                providers.add(InvoicesServiceProvider::new().series(series, Series::new(pattern)));
+            })
+            .create()
+            .boot()
+            .await;
+        let message = refused.expect_err(pattern).to_string();
+        assert!(message.contains("INVOICES_NUMBER"), "{pattern}: {message}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_draft_due_days_no_calendar_holds_is_refused_not_a_panic() {
+    let cluster = one().await;
+    cluster
+        .on(0, async || {
+            let mut draft = Invoice::make()
+                .buyer(Party::new("Acme"))
+                .line(Line::new("Design", eur("1.00")))
+                .save()
+                .await
+                .unwrap();
+            update!(draft {
+                due_days: Some(i64::MAX)
+            })
+            .await
+            .unwrap();
+            let refused = draft.issue().await.unwrap_err();
+            assert!(refused.to_string().contains("due"), "{refused}");
+            testing::assert_nothing_issued().await;
+        })
+        .await;
+}

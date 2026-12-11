@@ -5,7 +5,7 @@ use laravel::time::Timestamp;
 use laravel_currency::{Money, Rounding};
 use serde::{Deserialize, Serialize};
 
-use crate::{Error, Invoice, InvoiceStatus};
+use crate::{Error, Invoice};
 
 /// A number a quantity or a percent is: an integer, decimal text such as `"1.5"`, or a
 /// `Decimal`. Never a float, which can't hold 0.1 exactly.
@@ -251,8 +251,10 @@ impl Line {
         self
     }
 
-    /// Whether an invoice can take the line: a quantity that's a number, and a discount and taxes
-    /// from 0 to 100 percent, in the line's currency.
+    /// Whether an invoice can take the line: a quantity that's a number, a price from zero up, a
+    /// discount from nothing to what the line comes to, and taxes from 0 to 100 percent, in the
+    /// line's currency. A line that takes off, such as a deposit paid, has a negative quantity,
+    /// and no discount.
     ///
     /// ```
     /// use laravel_currency::Money;
@@ -260,12 +262,29 @@ impl Line {
     ///
     /// let line = Line::new("Hosting", Money::of("20.00", "EUR")?);
     /// assert!(line.clone().check().is_ok());
-    /// assert!(line.tax(Tax::new("VAT", "120")).check().is_err());
+    /// assert!(line.clone().tax(Tax::new("VAT", "120")).check().is_err());
+    /// assert!(line.discount(Money::of("25.00", "EUR")?).check().is_err());
     /// # Ok::<_, laravel_currency::Error>(())
     /// ```
     pub fn check(&self) -> Result<(), Error> {
-        self.quantity_number()?;
-        self.discount_amount(Rounding::HalfUp)?;
+        let quantity = self.quantity_number()?.normalized();
+        if self.unit_price.is_negative() {
+            return Err(self.invalid(format!(
+                "has a price of {}: give a line that takes off a negative quantity instead, such as .quantity(-1)",
+                self.unit_price
+            )));
+        }
+        let discount = self.discount_amount(Rounding::HalfUp)?;
+        let past = self.discount.is_some()
+            && (self.unit_price.exact().multiply(quantity))
+                .subtract(discount)
+                .round(Rounding::Floor)?
+                .is_negative();
+        if discount.is_negative() || past {
+            return Err(self.invalid(format!(
+                "has a discount of {discount}: a discount takes off from nothing to what the line comes to, and a line below zero takes none"
+            )));
+        }
         for tax in &self.taxes {
             tax.rate().map_err(|message| self.invalid(message))?;
         }
@@ -370,7 +389,9 @@ impl LineTax {
 /// `INVOICES_TAX_ROUNDING=total`, each rate's tax is rounded once on the invoice and shared back
 /// over its lines, so the lines add up to the invoice's totals exactly.
 ///
-/// A line of an issued invoice can't be created, changed or deleted.
+/// A line of an issued invoice can't be created, changed or deleted, and no line moves to
+/// another invoice or changes the amounts it was given (`fixed`, `credits_line_id`) through the
+/// model.
 ///
 /// ```no_run
 /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
@@ -446,14 +467,11 @@ impl InvoiceLine {
     }
 }
 
-/// Refuse a write to a line whose invoice isn't a draft.
+/// Refuse a write to a line whose invoice isn't a draft, as its row is now.
 async fn draft_only(invoice_id: i64) -> laravel::Result<()> {
-    let invoice = Invoice::find_or_fail(invoice_id).await?;
-    if invoice.status != InvoiceStatus::Draft {
-        return Err(Error::Issued {
-            invoice: invoice.name(),
-        }
-        .into());
+    let invoice = Invoice::locked(invoice_id).await?;
+    if !invoice.is_draft() {
+        return Err(invoice.issued().into());
     }
     Ok(())
 }
@@ -463,8 +481,22 @@ impl Hooks for InvoiceLine {
         draft_only(line.get(Self::invoice_id).copied().unwrap_or_default()).await
     }
 
-    async fn updating(&mut self, _changes: &Changes<Self>) -> laravel::Result<()> {
-        draft_only(self.invoice_id).await
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        draft_only(*changes.old(Self::invoice_id)).await?;
+        // A line stays on its invoice, and the amounts the package gave it stay as given...
+        if changes.has(Self::invoice_id)
+            || changes.has(Self::fixed)
+            || changes.has(Self::credits_line_id)
+            || *changes.old(Self::fixed)
+        {
+            return Err(self
+                .to_line()
+                .invalid(
+                    "keeps its invoice and the amounts it was given: delete it, and add another with invoice.add_line(..)",
+                )
+                .into());
+        }
+        Ok(())
     }
 
     async fn deleting(&self) -> laravel::Result<()> {

@@ -143,6 +143,10 @@ rounded:
 Either way `subtotal + tax == total`, and `invoice.taxes` has one `TaxTotal` per rate: its
 label (`VAT 20%`), base and amount.
 
+A price is never below zero, and a discount takes off from nothing up to what the line comes
+to. A line that takes off, such as a deposit already paid, has a negative quantity, and no
+discount: `Line::new("Deposit paid", Money::of("500.00", "EUR")?).quantity(-1)`.
+
 ## Sellers and buyers
 
 The seller is `INVOICES_SELLER_*` unless an invoice names another; the buyer is a model, through
@@ -199,8 +203,12 @@ let refused = update!(invoice { notes: "Changed" }).await;                  // E
 
 A draft, and its lines, can change or be deleted. Once issued, a write to the invoice or a line
 of it fails with `Error::Issued`, which says to credit it instead; the model's hooks
-refuse it, so every `update!`, `delete` and line `create` is covered. Bulk query updates skip
-model hooks, as they do for any model: leave the invoice tables to the package.
+refuse it, so every `update!`, `delete` and line `create` is covered. They check the row as it
+is in the database, so a copy of the draft loaded before it was issued, as by another request,
+is refused too, and a line never moves to another invoice. A line changed through the model is
+priced again from its quantity, unit price and discount when the invoice is issued. Bulk query
+updates and deletes skip model hooks, as they do for any model: leave the invoice tables to the
+package.
 
 ## Numbers
 
@@ -211,7 +219,9 @@ INVOICES_RESET=yearly                           # or never
 ```
 
 A pattern has `{number}`, or `{number:5}` padded to five digits, and may have `{year}` and
-`{month}` of the issue date; a series that starts again each year must have `{year}`. Each seller
+`{month}` of the issue date; a series that starts again each year must have `{year}`, and two
+series can't have patterns that only padding or punctuation tell apart, such as `INV-{number}`
+and `INV/{number:5}`, as they'd give one number, or one PDF file name, twice. Each seller
 organization counts on its own. Give the provider more series, such as one per shop:
 
 ```rust,no_run
@@ -266,7 +276,10 @@ A credit note is an `Invoice` of kind `CreditNote`, numbered in `credit_note`, w
 `InvoiceCredited` is dispatched. A share of a line is its share of the line's amount, discount
 and each tax, and the last share takes what's left, so crediting everything gives back the
 invoice's totals exactly. An invoice is never credited more than its total, nor a line more than
-its quantity, on any number of servers.
+its quantity, on any number of servers. A credit note names each line once and comes to more
+than nothing, or it's refused with `Error::OverCredit`; charge for more with an invoice. Only
+`invoice.credit()` issues one: `issue()` refuses a draft credit note made through the model, as
+it wouldn't count against its invoice.
 
 ## Show, download and send it
 
@@ -287,11 +300,22 @@ is rendered once its transaction commits and kept on `INVOICES_DISK` (the defaul
 `INVOICES_PATH/INV-2026-00001.pdf` (`invoices/{organization}/..` for an organization's), and
 read from there ever after, so it never changes, even if the template does. One that wasn't
 kept, as when the disk was down, is rendered on first use; `invoices:pdf` keeps every missing
-one. A draft's PDF is marked as one and never kept.
+one. A draft's PDF is marked as one and never kept. A file already at the path is used only
+when it's this invoice's, byte for byte: one that isn't, as when a database restored from a
+backup gives a number again, or staging shares the bucket, is never served or written over,
+and the PDF fails with `Error::Config` naming the file.
+
+Typst's fonts write Latin, Greek and Cyrillic, among others. A PDF/A shows no character its
+fonts lack, so for names and lines in scripts they don't, such as Chinese, Japanese, Korean or
+Thai, or with emoji, put
+fonts that have them in `resources/fonts` (`.ttf`, `.otf` or `.ttc`, such as the Noto fonts):
+Typst takes each character its own fonts lack from them. Without one, the PDF fails with
+`Error::Render` naming the characters. Control characters other than newlines and tabs are left
+out of what both templates show.
 
 The package's route, `GET /invoices/{invoice}/download`, takes signed links only, such as one in
-an email; your own pages that check who's signed in return `invoice.download()`, as Cashier's
-`downloadInvoice` does:
+an email, and tells caches not to keep the PDF; your own pages that check who's signed in return
+`invoice.download()`, as Cashier's `downloadInvoice` does:
 
 ```rust,no_run
 use laravel::prelude::*;
@@ -310,20 +334,23 @@ INVOICES_DOWNLOAD_PATH="/billing/{invoice}/pdf"  # by default /invoices/{invoice
 INVOICES_DOWNLOAD_ROUTE=false                    # or no route: register your own
 ```
 
-With it off, route the package's handler where you like, behind `ValidateSignature`, and the
-same signed links lead there:
+With it off, route the package's handler where you like, and the same signed links lead there.
+It checks the signature itself, so it's never open without one, as invoice ids are a count
+anyone can guess:
 
 ```rust,no_run
 # #[cfg(feature = "pdf")] {
-use laravel::http::middleware::ValidateSignature;
-
 let app = laravel::Application::configure().with_routing(|routing, _| {
     routing.web(|route| {
-        route.get("/account/invoices/{invoice}", laravel_invoices::download).middleware(ValidateSignature);
+        route.get("/account/invoices/{invoice}", laravel_invoices::download);
     });
 });
 # let _ = app; }
 ```
+
+It ignores no query parameter, so a link with one added after signing, such as an email
+service's `utm_source`, is refused even behind `ValidateSignature::ignore(["utm_source"])`. For
+such links, route a handler of your own that returns `invoice.download()`.
 
 `InvoiceMail` attaches the kept PDF from its disk when it's sent, so a queued email carries only
 its path; its body is the `invoices::mail` view:
@@ -386,8 +413,11 @@ with its taxes; nothing is priced again. A refund's tax is shared over the lines
 fees over the fees, and the rest over the tickets, so the credit note comes to the refund's
 `amount` and `tax` exactly. A refund of tickets leaves out the fees that aren't refundable, and
 money given back once every ticket went back, as `order.refund().amount(..)` may, is of the
-fees those refunds kept. Call them from listeners of laravel-ticketing's `OrderPaid` and
-`RefundIssued` to invoice every order.
+fees those refunds kept. Tickets given back count against their line, so a credit of the line
+after them gives back only the rest. Call them from listeners of laravel-ticketing's `OrderPaid`
+and `RefundIssued` to invoice every order: an order has one invoice and a refund one credit
+note, on any number of servers, so a listener delivered twice, or on two servers at once, fails
+the second time with `Error::Transition`.
 
 ## Run on many servers
 
@@ -407,6 +437,11 @@ The database is the only thing servers share, and the numbers are its:
 - An issue date never goes back in a series: a server whose clock is behind dates its invoice
   the series' last issue date.
 - A credit takes the invoice's row first, so credits of one invoice take turns.
+- A write to a draft through the model takes the draft's row first, so it waits for an issue in
+  flight and is refused once that commits. Inside a transaction of yours the row stays taken
+  until the end; outside one, an issue that starts and commits between the check and the write,
+  within one round trip, isn't seen: wrap edits of a draft that may be issued at the same time in
+  `db::transaction`.
 
 The test suite issues 200 invoices from ten servers at once in one series, with one in seven
 rolled back, on SQLite, PostgreSQL 16 and MySQL 8.4: the numbers are 1 to 171, each once.
@@ -443,11 +478,13 @@ and exemption reasons on taxes, UN/ECE unit codes, and the seller's legal regist
 
 - E-invoicing, above; VAT categories, reverse charge and exemption reasons are notes for now.
 - Taxes on taxes (Quebec's), and discounts or charges on the whole invoice rather than a line.
-- Translated labels in the templates (override the views), and other fonts in the PDF than
-  Typst's own.
+- Translated labels in the templates (override the views).
 - Quotes and pro formas, laravel-ticketing's quotes among them: a draft is a quote until it's
   issued.
-- Bulk query updates of `invoices` skip model hooks, so they could change an issued invoice; the
-  package never makes one.
+- Bulk query updates and deletes of `invoices` and `invoice_lines` skip model hooks, so they
+  could change or delete an issued invoice; the package never makes one.
+- A line's description, a party's details and notes have no length limit: a PDF of a very long
+  one takes longer to lay out (a 200,000-character description takes about 4 seconds in a debug
+  build). Check what buyers type before it reaches an invoice.
 - The PDF is kept after the commit, in memory: a crash in between leaves it to be rendered on
   first use or by `invoices:pdf`.

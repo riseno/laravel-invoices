@@ -46,11 +46,13 @@ impl InvoiceMail {
 
 impl Mailable for InvoiceMail {
     fn build(&self) -> laravel::Result<Message> {
+        // A header is one line, whatever a seller's name holds...
+        let subject = format!(
+            "{} {} from {}",
+            self.invoice.title, self.invoice.number, self.invoice.seller.name
+        );
         Ok(Message::new()
-            .subject(format!(
-                "{} {} from {}",
-                self.invoice.title, self.invoice.number, self.invoice.seller.name
-            ))
+            .subject(subject.split_whitespace().collect::<Vec<_>>().join(" "))
             .view(view("invoices::mail", data! { invoice => self.invoice }))
             .attach(self.pdf.clone()))
     }

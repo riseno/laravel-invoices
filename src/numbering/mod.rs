@@ -119,6 +119,20 @@ impl Series {
         }
     }
 
+    /// The pattern with what tells numbers apart only in looks taken out: `{number:5}` as
+    /// `{number}`, and the text as a file name keeps it.
+    fn alike(&self) -> String {
+        pieces(&self.pattern)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|piece| match piece {
+                Piece::Text(text) => crate::render::safe(text),
+                Piece::Part(part) if part.starts_with("number") => "{number}".to_owned(),
+                Piece::Part(part) => format!("{{{part}}}"),
+            })
+            .collect()
+    }
+
     /// Whether the pattern numbers every document uniquely, or why not, for `setting`.
     pub(crate) fn check(&self, setting: &str) -> Result<(), Error> {
         let tokens: Vec<&str> = pieces(&self.pattern)
@@ -237,13 +251,31 @@ impl Numbering {
                 format!("is `{}`: give `yearly` or `never`", config.reset),
             ));
         }
+        let setting = |name: &str| match name {
+            "invoice" => "INVOICES_NUMBER".to_owned(),
+            "credit_note" => "INVOICES_CREDIT_NOTE_NUMBER".to_owned(),
+            other => format!("The series `{other}`"),
+        };
+        // Numbers, and the PDFs' file names, that only padding or punctuation tell apart would
+        // name two documents of one seller alike...
+        let mut seen: Vec<(&str, &Series)> = Vec::new();
         for (name, series) in &self.series {
-            let setting = match name.as_str() {
-                "invoice" => "INVOICES_NUMBER".to_owned(),
-                "credit_note" => "INVOICES_CREDIT_NOTE_NUMBER".to_owned(),
-                other => format!("The series `{other}`"),
-            };
-            series.check(&setting)?;
+            series.check(&setting(name))?;
+            if let Some((other, earlier)) = seen
+                .iter()
+                .find(|(_, earlier)| earlier.alike() == series.alike())
+            {
+                return Err(Error::config(
+                    &setting(name),
+                    format!(
+                        "is `{}` and {} is `{}`, so they'd give one number twice: give each series a prefix of its own, such as CN- for credit notes",
+                        series.pattern,
+                        setting(other),
+                        earlier.pattern
+                    ),
+                ));
+            }
+            seen.push((name, series));
         }
         Ok(())
     }

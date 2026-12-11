@@ -1,6 +1,6 @@
 use std::fmt;
 
-use laravel::db::Json;
+use laravel::db::{self, Json};
 use laravel::model::{Changes, Draft, HasMany, Hooks, model};
 use laravel::prelude::*;
 use laravel::time::Timestamp;
@@ -281,6 +281,17 @@ impl Invoice {
             .order_by(Self::id)
     }
 
+    /// The invoice `id` as its row is now, its lock taken first: a write that checks it waits
+    /// for an issue in flight on another server, and inside a transaction holds it to the end.
+    /// The update changes nothing, and MySQL counts no row for it.
+    pub(crate) async fn locked(id: i64) -> laravel::Result<Self> {
+        db::table("invoices")
+            .filter(db::col("id").eq(id))
+            .update(db::values! { status: db::col("status") })
+            .await?;
+        Self::find_or_fail(id).await
+    }
+
     /// The error for a change to an issued invoice.
     pub(crate) fn issued(&self) -> Error {
         Error::Issued {
@@ -317,20 +328,12 @@ impl Hooks for Invoice {
         Ok(())
     }
 
+    // Each write checks the row as it is now, not as this copy of it was loaded: a draft loaded
+    // before another request issued it is that issued invoice...
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
-        let was = if changes.has(Self::status) {
-            *changes.old(Self::status)
-        } else {
-            self.status
-        };
-        if was != InvoiceStatus::Draft {
-            return Err(Error::Issued {
-                invoice: changes
-                    .old(Self::number)
-                    .clone()
-                    .unwrap_or_else(|| self.name()),
-            }
-            .into());
+        let row = Self::locked(self.id).await?;
+        if !row.is_draft() {
+            return Err(row.issued().into());
         }
         let issuing = changes.has(Self::status)
             || changes.has(Self::number)
@@ -350,10 +353,11 @@ impl Hooks for Invoice {
     }
 
     async fn deleting(&self) -> laravel::Result<()> {
-        if self.is_draft() {
+        let row = Self::locked(self.id).await?;
+        if row.is_draft() {
             Ok(())
         } else {
-            Err(self.issued().into())
+            Err(row.issued().into())
         }
     }
 }

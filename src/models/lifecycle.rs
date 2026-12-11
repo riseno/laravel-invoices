@@ -3,10 +3,11 @@
 //! the same step at once take it once.
 
 use laravel::db;
-use laravel::time::ToSpan;
+use laravel::time::{Timestamp, ToSpan};
+use laravel_currency::Money;
 
 use crate::config::InvoicesConfig;
-use crate::models::builder::{price, write};
+use crate::models::builder::{derive, price, write};
 use crate::numbering::{self, Numbering};
 use crate::{
     Error, Invoice, InvoiceIssued, InvoiceKind, InvoiceLine, InvoicePaid, InvoiceStatus,
@@ -27,7 +28,8 @@ impl Invoice {
     /// transaction that rolls back gives its number back. Numbers have no gaps and no repeats.
     ///
     /// It fails with [`Error::Incomplete`] for a draft without lines, a buyer or a seller, and
-    /// [`Error::Transition`] for one another server has issued.
+    /// [`Error::Transition`] for one another server has issued, or a draft credit note, which
+    /// [`credit`](Self::credit) issues.
     ///
     /// ```no_run
     /// # async fn example(draft: laravel_invoices::Invoice) -> laravel::Result<()> {
@@ -37,7 +39,10 @@ impl Invoice {
     /// ```
     pub async fn issue(&self) -> laravel::Result<Self> {
         let id = self.id;
-        let invoice = db::transaction_with_attempts(ATTEMPTS, async |_| issue(id).await).await?;
+        let invoice = db::transaction_with_attempts(ATTEMPTS, async |_| {
+            issue(id, InvoiceKind::Invoice).await
+        })
+        .await?;
         after_issue(&invoice).await?;
         Ok(invoice)
     }
@@ -133,8 +138,8 @@ impl Invoice {
     }
 }
 
-/// Issue the draft `id`, in the caller's transaction.
-pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
+/// Issue the draft `id`, a document of `kind`, in the caller's transaction.
+pub(crate) async fn issue(id: i64, kind: InvoiceKind) -> laravel::Result<Invoice> {
     let now = laravel::now();
     // The guarded transition first: it takes the invoice's row, so a second server issuing the
     // same draft waits, then matches nothing...
@@ -148,6 +153,15 @@ pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
     if moved == 0 {
         return Err(invoice
             .refuse("issued", format!("it's {} already", invoice.status))
+            .into());
+    }
+    // A credit note counts against its invoice, which only invoice.credit() does...
+    if invoice.kind != kind {
+        return Err(invoice
+            .refuse(
+                "issued",
+                "a credit note is issued by invoice.credit(), which counts it against its invoice",
+            )
             .into());
     }
     let incomplete = |message: &str| Error::Incomplete {
@@ -174,6 +188,7 @@ pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
     }
 
     let config = InvoicesConfig::current();
+    let lines = derive(lines, config.rounding()?)?;
     let priced = price(&invoice, &lines, &config)?;
     write(&invoice, &lines, &priced).await?;
 
@@ -187,14 +202,17 @@ pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
         (None, InvoiceKind::CreditNote) => None,
         (None, InvoiceKind::Invoice) => {
             let days = invoice.due_days.unwrap_or(config.due_days);
-            Some(
-                taken
-                    .date
-                    .checked_add(days.days())
-                    .map_err(|error| laravel::Error::msg(error.to_string()))?,
-            )
+            let due = u16::try_from(days)
+                .ok()
+                .and_then(|days| taken.date.checked_add(i64::from(days).days()).ok());
+            Some(due.ok_or_else(|| {
+                incomplete(&format!(
+                    "it's due {days} days after it's issued: give due_in(..) from 0 to 65535 days"
+                ))
+            })?)
         }
     };
+    // What the package alone records, as a draft's row may say otherwise...
     Invoice::query()
         .filter(Invoice::id.eq(id))
         .update()
@@ -203,6 +221,16 @@ pub(crate) async fn issue(id: i64) -> laravel::Result<Invoice> {
         .counter_id(taken.counter)
         .issue_date(taken.date)
         .due_date(due_date)
+        .credited(Money::zero(invoice.currency()).map_err(Error::from)?)
+        .credited_invoice_id(
+            invoice
+                .credited_invoice_id
+                .filter(|_| kind == InvoiceKind::CreditNote),
+        )
+        .paid_at(None::<Timestamp>)
+        .voided_at(None::<Timestamp>)
+        .pdf_disk(None::<String>)
+        .pdf_path(None::<String>)
         .await?;
 
     let invoice = Invoice::find_or_fail(id).await?;

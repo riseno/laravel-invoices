@@ -36,10 +36,11 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
             table.string("pdf_disk").nullable();
             table.string("pdf_path").nullable();
             table.timestamps();
-            // No number twice from one counter, whatever happens to the counter's row...
+            // No number twice from one counter, whatever happens to the counter's row, and one
+            // document of a record, such as an order's invoice, on any number of servers...
             table.unique(["counter_id", "sequence"]);
+            table.unique(["source_type", "source_id"]);
             table.index(["buyer_type", "buyer_id"]);
-            table.index(["source_type", "source_id"]);
             table.index(["organization_id", "status"]);
         })
         .await?;

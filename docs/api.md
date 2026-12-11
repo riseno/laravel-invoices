@@ -38,7 +38,7 @@ make it with `Invoice::make()`.
 | `credited_invoice_id` | `Option<i64>` | For a credit note, the invoice it corrects |
 | `seller`, `buyer` | `Party` | As they were when it was made (JSON columns) |
 | `buyer_type`, `buyer_id` | `Option<String>`, `Option<i64>` | The model it's made out to, by table and key |
-| `source_type`, `source_id` | `Option<String>`, `Option<i64>` | The record it was made from: `ticketing_orders` and the order's id |
+| `source_type`, `source_id` | `Option<String>`, `Option<i64>` | The record it was made from, its only document: `ticketing_orders` and the order's id, or for a refund's credit note `ticketing_refunds` and the refund's |
 | `issue_date`, `supply_date`, `due_date` | `Option<Date>` | |
 | `due_days` | `Option<i64>` | For a draft without a due date: days from issue |
 | `notes`, `payment_terms` | `Option<String>` | |
@@ -59,7 +59,7 @@ make it with `Invoice::make()`.
 | `creditable()` | `Result<Money, laravel_currency::Error>` | `total` less `credited` |
 | `lines()` | query of `InvoiceLine` | `.order_by(InvoiceLine::id)` for the invoice's order |
 | `add_line(Line)` | `InvoiceLine` | A draft's only; prices the draft again |
-| `issue()` | `Invoice` | A draft: numbered, priced, issued, `InvoiceIssued`; its PDF kept after the commit |
+| `issue()` | `Invoice` | A draft invoice: numbered, priced again from its lines, issued, `InvoiceIssued`; its PDF kept after the commit. A draft credit note is `credit()`'s to issue |
 | `mark_paid()` | `Invoice` | Issued to paid, `InvoicePaid` |
 | `void()` | `Invoice` | With `INVOICES_ALLOW_VOID=true`: an issued, unpaid, uncredited invoice to void, `InvoiceVoided` |
 | `credit()` | `CreditNote` | See [Credit notes](#credit-notes) |
@@ -68,12 +68,15 @@ make it with `Invoice::make()`.
 | `document()` | `Document` | What its templates show |
 | `html()` | `String` | The `invoices::invoice` view |
 | `pdf()` | `Vec<u8>` | Feature `pdf`: the kept PDF, kept now if it wasn't; a draft's rendered each time |
-| `download()` | `Download` | Feature `pdf`: `INV-2026-00001.pdf` |
+| `download()` | `Download` | Feature `pdf`: `INV-2026-00001.pdf`, `Cache-Control: private, no-store` |
 
 A write through the model to an issued invoice, or to a line of one, (`update!`, `delete`,
-`InvoiceLine::create`) fails with `Error::Issued`; a draft's `status`, `number`, `sequence`,
-`issued_at` and `kind` are `issue()`'s to set, and `Invoice::create()` makes drafts only. Bulk
-query writes skip model hooks.
+`InvoiceLine::create`) fails with `Error::Issued`, checked on the row in the database, under its
+lock, so a copy loaded while it was a draft is refused too; a draft's `status`, `number`,
+`sequence`, `issued_at` and `kind` are `issue()`'s to set, and `Invoice::create()` makes drafts
+only. A line's `invoice_id`, `fixed` and `credits_line_id`, and a fixed line, don't change
+through the model (`Error::InvalidLine`). `issue()` records `credited`, `paid_at`, `voided_at`
+and the kept PDF itself, whatever the draft's row says. Bulk query writes skip model hooks.
 
 ## Making one
 
@@ -99,7 +102,8 @@ query writes skip model hooks.
 `Line::new(description, unit_price)`, `.quantity(n)`, `.unit(text)`, `.discount(Money)`,
 `.discount_percent(n)`, `.tax(Tax)` (again for another), `.check()`. Quantities and percents
 take a `Number`: an integer, decimal text such as `"1.5"`, or a `Decimal`; a float doesn't
-compile.
+compile. `check()` refuses a price below zero and a discount below nothing or past what the line
+comes to; a line that takes off has a negative quantity and no discount.
 
 `Tax { name, percent, inclusive }`: `Tax::new(name, percent)`, added to the price;
 `.inclusive()`, in it; `.label()`, `VAT 20%`. Several taxes on a line are each a percent of the
@@ -135,8 +139,9 @@ credit note, an `Invoice` of kind `CreditNote` in the `credit_note` series.
 | `line(Line)` | A line of its own, priced as an invoice's |
 | `notes(text)` | |
 
-Refused with `Error::OverCredit` past the invoice's total or a line's quantity, and with
-`Error::Transition` for a draft, a void invoice or a credit note.
+Refused with `Error::OverCredit` past the invoice's total or a line's quantity, for a line named
+twice, and for a credit note that comes to nothing or less; with `Error::Transition` for a draft,
+a void invoice or a credit note.
 
 ## Parties
 
@@ -179,10 +184,16 @@ PDF): `title` (`Invoice`, `Credit note`), `number`, `draft`, `status`, `issue_da
 The PDF is PDF/A-3u, A4, with Typst's embedded fonts, its identifier the invoice's number and its
 date the issue date, so the same invoice renders to the same bytes. Kept at
 `{INVOICES_PATH}/{number}.pdf`, or `{INVOICES_PATH}/{organization_id}/{number}.pdf`, on
-`INVOICES_DISK`; a file already there is used, never written over.
+`INVOICES_DISK`; a file already there is used when it's this invoice's, byte for byte, and never
+written over: another document's fails with `Error::Config` naming it.
+
+Fonts: Typst's embedded fonts, then the application's in `resources/fonts` (`.ttf`, `.otf`,
+`.ttc`, by file name) for each character Typst's lack. A character no font has fails the PDF
+with `Error::Render` naming it. The `Document`'s text has no control characters but newlines and
+tabs.
 
 `InvoiceMail { invoice: Document, pdf: Attachment }` (feature `pdf`): `InvoiceMail::new(&invoice)`
-keeps the PDF first if it isn't; subject `Invoice INV-2026-00001 from {seller}`.
+keeps the PDF first if it isn't; subject `Invoice INV-2026-00001 from {seller}`, on one line.
 
 ## laravel-ticketing
 
@@ -190,9 +201,9 @@ Feature `ticketing`, on laravel-ticketing 0.2.
 
 | Item | |
 | --- | --- |
-| `Invoice::for_order(&order)` | A `PendingInvoice` of a paid, refunding or refunded order: each ticket or seat line (a bundle's ticket lines, as `Bundle: Ticket type`) with its discount and taxes, each fee the buyer paid with its taxes, all `fixed`; refused for an unpaid order, one whose lines don't add up to its total, and one invoiced already |
+| `Invoice::for_order(&order)` | A `PendingInvoice` of a paid, refunding or refunded order: each ticket or seat line (a bundle's ticket lines, as `Bundle: Ticket type`) with its discount and taxes, each fee the buyer paid with its taxes, all `fixed`, with the order as its source; refused for an unpaid order and one whose lines don't add up to its total, and with `Error::Transition` for one invoiced already, on any number of servers |
 | `Invoice::of_order(&order)` | `Option<Invoice>`: the invoice made for it |
-| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the lines' taxes, the fees over the fees, the rest over the tickets, by largest remainder, of the lines the refund is of: for tickets, all but the fees that aren't refundable; for money alone, every line, or once every ticket went back before it, the fees those kept; a part none of those lines can take, over every line of its kind. Tickets as how many went back, fees and money alone as one of their share |
+| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the lines' taxes, the fees over the fees, the rest over the tickets, by largest remainder, of the lines the refund is of: for tickets, all but the fees that aren't refundable; for money alone, every line, or once every ticket went back before it, the fees those kept; a part none of those lines can take, over every line of its kind. Tickets as how many went back, counted against their line; fees and money alone as one of their share. The refund is its source: a second for it fails with `Error::Transition`, on any number of servers |
 
 ## Events
 
@@ -215,7 +226,8 @@ database, so they see what any instance committed.
 
 `InvoicesServiceProvider::new()`, `.series(name, Series)`. It registers the migration, the
 `invoices` view namespace, the series, and with `pdf` the route and the command. Booting fails
-with `Error::Config` naming the setting for a pattern that could repeat a number, an
+with `Error::Config` naming the setting for a pattern that could repeat a number, two series
+that only padding or punctuation tell apart, an
 `INVOICES_RESET`, `INVOICES_TAX_ROUNDING`, `INVOICES_ROUNDING` or `INVOICES_TIMEZONE` that isn't
 one, `INVOICES_DUE_DAYS` outside 0 to 3650, and an `INVOICES_DOWNLOAD_PATH` without
 `{invoice}` while the route is on.
@@ -241,7 +253,7 @@ one, `INVOICES_DUE_DAYS` outside 0 to 3650, and an `INVOICES_DOWNLOAD_PATH` with
 
 | Route (feature `pdf`) | |
 | --- | --- |
-| `GET /invoices/{invoice}/download`, or `INVOICES_DOWNLOAD_PATH` | `laravel_invoices::download`: the PDF, behind `ValidateSignature` (403 without a valid, unexpired signature); none with `INVOICES_DOWNLOAD_ROUTE=false`, for an application to route the handler itself |
+| `GET /invoices/{invoice}/download`, or `INVOICES_DOWNLOAD_PATH` | `laravel_invoices::download(invoice, request)`: the PDF, with `Cache-Control: private, no-store`, behind `ValidateSignature`; the handler checks the signature itself too, ignoring no query parameter (403 without a valid, unexpired signature, wherever it's routed); none with `INVOICES_DOWNLOAD_ROUTE=false`, for an application to route the handler itself |
 
 | Command (feature `pdf`) | |
 | --- | --- |
@@ -258,14 +270,14 @@ one, `INVOICES_DUE_DAYS` outside 0 to 3650, and an `INVOICES_DOWNLOAD_PATH` with
 | `Incomplete { invoice, message }` | 422 | Issued without lines, a buyer or a seller; saved without a line or a currency; an unpaid order |
 | `InvalidLine { line, message }` | 422 | A quantity, percent, discount or currency an invoice can't take |
 | `OverCredit { invoice, message }` | 422 | More than is left of the invoice or a line, or a line it doesn't have |
-| `Config { setting, message }` | 500 | A setting, a pattern, or a series that isn't one |
-| `Render { message }` | 500 | The PDF template didn't compile: Typst's errors with line and column |
+| `Config { setting, message }` | 500 | A setting, a pattern, or a series that isn't one; another document's file at a PDF's path |
+| `Render { message }` | 500 | The PDF template didn't compile: Typst's errors with line and column, or the characters no font has |
 | `Money(laravel_currency::Error)` | 422 | laravel-currency refused an amount |
 
 ## Tables
 
-- `invoices`: the fields above; unique `(counter_id, sequence)`; indexes on `(buyer_type,
-  buyer_id)`, `(source_type, source_id)`, `(organization_id, status)`.
+- `invoices`: the fields above; unique `(counter_id, sequence)` and `(source_type, source_id)`;
+  indexes on `(buyer_type, buyer_id)`, `(organization_id, status)`.
 - `invoice_lines`: the fields above, `invoice_id` cascading.
 - `invoice_counters`: `series`, `organization_id` (0 for none), `period`, `number`,
   `last_issued_on`; unique `(series, organization_id, period)`.

@@ -138,11 +138,11 @@ impl Invoice {
             taxes: taxes
                 .iter()
                 .map(|tax| DocumentTax {
-                    label: if tax.inclusive {
+                    label: text(&if tax.inclusive {
                         format!("{} (included)", tax.label())
                     } else {
                         tax.label()
-                    },
+                    }),
                     base: money(tax.base),
                     amount: money(tax.amount),
                 })
@@ -151,8 +151,8 @@ impl Invoice {
             tax: money(tax),
             total: money(total),
             currency: self.currency().code().to_owned(),
-            notes: self.notes.clone(),
-            payment_terms: self.payment_terms.clone(),
+            notes: self.notes.as_deref().map(text),
+            payment_terms: self.payment_terms.as_deref().map(text),
         })
     }
 
@@ -206,7 +206,9 @@ impl Invoice {
     /// ```
     #[cfg(feature = "pdf")]
     pub async fn download(&self) -> laravel::Result<Download> {
-        Ok(Download::new(self.filename(), self.pdf().await?))
+        // A buyer's details, behind a link or a session: never kept by a shared cache...
+        Ok(Download::new(self.filename(), self.pdf().await?)
+            .with_header("cache-control", "private, no-store"))
     }
 
     /// `INV-2026-00001.pdf`: the number, kept to letters, digits, `-` and `_`.
@@ -218,8 +220,7 @@ impl Invoice {
 }
 
 /// `text` kept to what a file name can hold anywhere.
-#[cfg(feature = "pdf")]
-fn safe(text: &str) -> String {
+pub(crate) fn safe(text: &str) -> String {
     text.chars()
         .map(|char| {
             if char.is_ascii_alphanumeric() || char == '-' || char == '_' {
@@ -231,15 +232,23 @@ fn safe(text: &str) -> String {
         .collect()
 }
 
+/// `written` without control characters but newlines and tabs: a PDF/A can't show them.
+fn text(written: &str) -> String {
+    written
+        .chars()
+        .filter(|char| !char.is_control() || matches!(char, '\n' | '\t'))
+        .collect()
+}
+
 fn party(party: &Party) -> PartyLines {
     let mut address = party.address.clone();
     address.extend(party.locality());
     address.extend(party.country.clone());
     PartyLines {
-        name: party.name.clone(),
-        address,
-        tax_id: party.tax_id.clone(),
-        email: party.email.clone(),
+        name: text(&party.name),
+        address: address.iter().map(|line| text(line)).collect(),
+        tax_id: party.tax_id.as_deref().map(text),
+        email: party.email.as_deref().map(text),
     }
 }
 
@@ -255,19 +264,25 @@ fn document_line(
     };
     DocumentLine {
         number,
-        description: line.description.clone(),
+        description: text(&line.description),
         quantity: line.quantity.clone(),
-        unit: line.unit.clone(),
+        unit: line.unit.as_deref().map(text),
         unit_price: money(line.unit_price),
         discount,
         amount: money(line.amount),
-        taxes: line.taxes.iter().map(|tax| tax.tax().label()).collect(),
+        taxes: line
+            .taxes
+            .iter()
+            .map(|tax| text(&tax.tax().label()))
+            .collect(),
     }
 }
 
 /// Keep the PDF of the issued invoice `id` on `INVOICES_DISK`, once: rendered and written the
 /// first time, and read from there after. Two servers storing it at once write the same file,
-/// and the first to record it wins. Returns the disk and the path.
+/// and the first to record it wins. A file already at the path that isn't this invoice's, as
+/// after a database restore gave its number again, is left as it is, and refused. Returns the
+/// disk and the path.
 #[cfg(feature = "pdf")]
 pub(crate) async fn store(id: i64) -> laravel::Result<(String, String)> {
     let invoice = Invoice::find_or_fail(id).await?;
@@ -290,11 +305,20 @@ pub(crate) async fn store(id: i64) -> laravel::Result<(String, String)> {
     }
     let path = format!("{path}/{}", invoice.filename());
     let storage = laravel::storage::disk(&disk)?;
-    // A file already there was written by another server, or before a crash, for this same
-    // issued invoice: numbers are never reused once committed...
+    let pdf = pdf::render(&invoice.document().await?, &invoice).await?;
+    // A file already there is this invoice's, written by another server or before a crash,
+    // only if it's the same bytes, as the same invoice renders to: else it's another buyer's...
     if !storage.exists(&path).await? {
-        let pdf = pdf::render(&invoice.document().await?, &invoice).await?;
         storage.put(&path, pdf).await?;
+    } else if storage.get(&path).await?.as_ref() != pdf.as_slice() {
+        return Err(crate::Error::config(
+            "INVOICES_PATH",
+            format!(
+                "has {path} on the disk `{disk}` already, and it's another document's, not {}'s: move it away, or give these invoices a directory of their own, then run invoices:pdf",
+                invoice.name()
+            ),
+        )
+        .into());
     }
     let recorded = Invoice::query()
         .filter(Invoice::id.eq(id) & Invoice::pdf_path.is_null())
