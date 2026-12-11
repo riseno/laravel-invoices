@@ -10,7 +10,6 @@ repository = "https://github.com/riseno/laravel-invoices"
 homepage = "https://packages.atomesh.io/packages/laravel-invoices"
 keywords = ["laravel", "invoices", "invoice", "pdf", "billing"]
 categories = ["web-programming", "finance"]
-publish = false
 exclude = [".env", "*.sqlite*"]
 
 [package.metadata.docs.rs]

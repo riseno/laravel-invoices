@@ -1,7 +1,11 @@
 # API sketch
 
 Written before the code, as the owner's rule 1 asks: the public API on one screen, the concepts
-it has and the ones it leaves out, and why. The README and `docs/api.md` describe what shipped.
+it has and the ones it leaves out, and why. The README and `docs/api.md` describe what shipped;
+the sketch is kept as the design, with its code updated where the security review and the dogfood
+test changed it: `credit().quantity(&line, n)` takes one of `invoice.lines()`, `void()` is off
+unless `INVOICES_ALLOW_VOID=true`, `html()` returns a response, and `Error::Transition` is
+`AlreadyIssued`, `AlreadyPaid`, `AlreadyVoided` and `NotAllowed`.
 
 ## The whole package in one screen
 
@@ -32,13 +36,14 @@ update!(invoice { notes: "changed" }).await;              // Err(Error::Issued {
 
 // After issue
 invoice.mark_paid().await?;                               // InvoicePaid
-invoice.void().await?;                                    // InvoiceVoided, unpaid only; the number stays used
+invoice.void().await?;                                    // InvoiceVoided, unpaid only, with INVOICES_ALLOW_VOID=true; the number stays used
 let credit = invoice.credit().await?;                     // everything left, CN-2026-00001: InvoiceCredited
-let credit = invoice.credit().quantity(1, 2).notes("Two returned").await?;   // 2 of line 1, at its share
+let first = &invoice.lines().get().await?[0];
+let credit = invoice.credit().quantity(first, 2).notes("Two returned").await?;   // 2 of that line, at its share
 let credit = invoice.credit().line(Line::new("Goodwill", Money::of("10.00", "EUR")?).tax(vat)).await?;
 
 // Output
-let html = invoice.html().await?;                         // view `invoices::invoice`, overridable
+let html = invoice.html().await?;                         // a response from the view `invoices::invoice`, overridable
 let pdf = invoice.pdf().await?;                           // Typst, stored on INVOICES_DISK at issue, then read
 return invoice.download().await;                          // a Download for your own routes, as Cashier's
 let link = url::temporary_signed_route(laravel_invoices::download, 7.days(), &invoice)?;
@@ -111,7 +116,7 @@ laravel_invoices::testing::assert_issued(|invoice| invoice.total == Money::of("4
   country, tax ID and structured address; lines keep quantity, unit, net and per-line taxes; the
   invoice keeps one `TaxTotal` per rate. The PDF is Typst, which writes PDF/A-3 with attached
   files, as Factur-X needs.
-- **Quotes and pro formas**: a draft is a quote until it's issued.
+- **Quotes and pro formas**: no API (a quote isn't a sale, and issuing one would take an invoice number).
 - **Payments**: `mark_paid` records one; charging is laravel-ticketing's or Cashier's.
 - **Translations** of the template's labels: override the views.
 - **Compound taxes** (a tax on a tax), document-level discounts and charges.
