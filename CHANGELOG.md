@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (0.1.1)
+
+- Feature `ticketing`: a refund made again after laravel-ticketing's `RefundFailed` is credited once. The failed refund's credit note stands, as the buyer is owed it still, and a refund after it gives back only what goes beyond the credit notes before it; the same money again fails with `Error::AlreadyIssued`, naming the earlier credit note, which a listener of `RefundIssued` takes as done. Before, it was credited a second time. Tested against laravel-ticketing 0.2.1.
+
 ## 0.1.0
 
 Released on 2026-12-11, for `laravel-rust` 0.3.0.

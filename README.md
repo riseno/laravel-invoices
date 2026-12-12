@@ -489,8 +489,11 @@ fees those refunds kept. Tickets given back count against their line, so a credi
 after them gives back only the rest. An order has one invoice and a refund one credit note, on
 any number of servers, so a listener of laravel-ticketing's `OrderPaid` or `RefundIssued`
 delivered twice, or on two servers at once, fails the second time with `Error::AlreadyIssued`,
-which it takes as done, and passes any other refusal on. A guest's order is made out to its
-email:
+which it takes as done, and passes any other refusal on. A refund the gateway couldn't pay,
+laravel-ticketing's `RefundFailed`, keeps its credit note, as the buyer is owed it still, so a
+refund made again after it is credited only beyond that credit note: the same money again fails
+with `Error::AlreadyIssued`, naming it, and the listener takes it as done. A guest's order is
+made out to its email:
 
 ```rust,no_run
 # #[cfg(feature = "ticketing")]

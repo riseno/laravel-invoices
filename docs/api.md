@@ -215,7 +215,7 @@ Feature `ticketing`, on laravel-ticketing 0.2.
 | --- | --- |
 | `Invoice::for_order(&order)` | A `PendingInvoice` of a paid, refunding or refunded order: each ticket or seat line (a bundle's ticket lines, as `Bundle: Ticket type`) with its discount and taxes, each fee the buyer paid with its taxes, all `fixed`, with the order as its source; refused for an unpaid order and one whose lines don't add up to its total, and with `Error::AlreadyIssued` for one invoiced already, from `for_order` or its `issue()`, on any number of servers |
 | `Invoice::of_order(&order)` | `Option<Invoice>`: the invoice made for it |
-| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the lines' taxes, the fees over the fees, the rest over the tickets, by largest remainder, of the lines the refund is of: for tickets, all but the fees that aren't refundable; for money alone, every line, or once every ticket went back before it, the fees those kept; a part none of those lines can take, over every line of its kind. Tickets as how many went back, counted against their line; fees and money alone as one of their share. The refund is its source: a second for it fails with `Error::AlreadyIssued`, on any number of servers; one of another order's refunds with `Error::NotAllowed` |
+| `invoice.credit_refund(&refund)` | A credit note of exactly `refund.amount` and `refund.tax`: the tax shared over the lines' taxes, the fees over the fees, the rest over the tickets, by largest remainder, of the lines the refund is of: for tickets, all but the fees that aren't refundable; for money alone, every line, or once every ticket went back before it, the fees those kept; a part none of those lines can take, over every line of its kind. Tickets as how many went back, counted against their line; fees and money alone as one of their share. The refund is its source: a second for it fails with `Error::AlreadyIssued`, on any number of servers; one of another order's refunds with `Error::NotAllowed`. A failed refund's credit note stands, so a refund after it gives back only what goes beyond that credit note, and fails with `Error::AlreadyIssued` naming it when nothing does |
 
 ## Events
 
@@ -290,7 +290,7 @@ message is logged at `debug`. `InvoicesError`, implemented for `laravel::Error`,
 | Variant | Status | When |
 | --- | --- | --- |
 | `Issued { invoice }` | 409 | A change to an issued invoice or a line of it |
-| `AlreadyIssued { invoice }` | 409 | Done already, nothing changed: a draft issued twice, an order's invoice or a refund's credit note made again (`invoice`, its number; for two servers at once, `The invoice of ticketing_orders 5`) |
+| `AlreadyIssued { invoice }` | 409 | Done already, nothing changed: a draft issued twice, an order's invoice or a refund's credit note made again, or a refund of what a failed refund's credit note gave back (`invoice`, its number; for two servers at once, `The invoice of ticketing_orders 5`) |
 | `AlreadyPaid { invoice }` | 409 | Done already: marked paid twice |
 | `AlreadyVoided { invoice }` | 409 | Done already: voided twice |
 | `NotAllowed { invoice, action, message, hint }` | 409 | A step it can't take from where it is: voided while `INVOICES_ALLOW_VOID` is off, when paid or credited, paid or credited when void, a draft paid or credited, a credit note voided, credited or issued through the model; `hint` is the developer's, and never in JSON |

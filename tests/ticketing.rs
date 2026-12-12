@@ -8,7 +8,8 @@ mod common;
 use common::{Cluster, User, eur, user};
 use laravel_invoices::prelude::*;
 use laravel_ticketing::{
-    Event, HasTickets, LineKind, Order, OrderLine, Payment, TicketingServiceProvider,
+    Event, FakeGateway, HasTickets, LineKind, Order, OrderLine, Payment, PaymentEvent, Ticket,
+    TicketingServiceProvider, Webhook, Webhooks,
 };
 
 impl HasTickets for User {}
@@ -451,6 +452,154 @@ async fn an_order_is_invoiced_once_and_a_refund_credited_once_however_often_and_
             assert_eq!(credit_notes[0].source_id, Some(refund.id));
             let invoice = Invoice::find_or_fail(invoices[0].id).await.unwrap();
             assert_eq!(invoice.credited, refund.amount);
+        })
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refund_the_gateway_couldnt_pay_keeps_its_credit_note_and_a_refund_made_again_is_credited_only_beyond_it()
+ {
+    let gateway = FakeGateway::new();
+    let cluster = common::cluster_with(1, |builder, _| {
+        let gateway = gateway.clone();
+        builder.with_providers(|providers| {
+            providers.add(TicketingServiceProvider::new().gateway(gateway));
+        })
+    })
+    .await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    cluster
+        .on(0, async || {
+            let taylor = user("Taylor").await;
+            let concert = Event::create().name("Rust Fest").await.unwrap();
+            let ga = concert
+                .ticket_types()
+                .create()
+                .name("General admission")
+                .capacity(100)
+                .price(eur("49.00"))
+                .await
+                .unwrap();
+            concert
+                .tax_rates()
+                .create()
+                .name("VAT")
+                .percent(20)
+                .await
+                .unwrap();
+            concert
+                .fees()
+                .create()
+                .name("Booking fee")
+                .amount(eur("1.50"))
+                .taxed(true)
+                .await
+                .unwrap();
+            concert
+                .fees()
+                .create()
+                .name("Card fee")
+                .percent("2.5")
+                .refundable(false)
+                .await
+                .unwrap();
+            // A ticket's refund credited, then failed at the gateway, as RefundFailed says...
+            let bought = async || {
+                let checkout = ga
+                    .hold(3)
+                    .for_user(&taylor)
+                    .await
+                    .unwrap()
+                    .checkout()
+                    .await
+                    .unwrap();
+                gateway.pay(&checkout.session_id).await.unwrap();
+                let order = Order::find_or_fail(checkout.order.id).await.unwrap();
+                let tickets = (order.tickets().order_by(Ticket::number).get())
+                    .await
+                    .unwrap();
+                let invoice = Invoice::for_order(&order)
+                    .await
+                    .unwrap()
+                    .buyer(&taylor)
+                    .issue()
+                    .await
+                    .unwrap();
+                let failed = tickets[0].refund().await.unwrap();
+                let credit = invoice.credit_refund(&failed).await.unwrap();
+                assert_eq!((credit.total, credit.tax), (failed.amount, failed.tax));
+                let refund_id = gateway.refunds().last().unwrap().id.clone();
+                Webhooks::receive(Webhook {
+                    id: format!("evt_{refund_id}"),
+                    gateway: "fake".into(),
+                    kind: "refund.failed".into(),
+                    event: Some(PaymentEvent::RefundFailed { refund_id }),
+                })
+                .await
+                .unwrap();
+                (order, invoice, failed, credit)
+            };
+            // Once the failed refund's money is made again, the invoice is credited what the
+            // order's refunds gave back, the failed one's credit note standing for its own.
+            let settled = async |order: &Order, invoice: &Invoice| {
+                let order = Order::find_or_fail(order.id).await.unwrap();
+                let invoice = Invoice::find_or_fail(invoice.id).await.unwrap();
+                assert_eq!(invoice.credited, order.refunded);
+                (order, invoice)
+            };
+            // The card fee the tickets kept, given back last, credits the invoice in full.
+            let fee_back = async |order: &Order, invoice: &Invoice| {
+                let (order, invoice) = settled(order, invoice).await;
+                let fee = (order.refund())
+                    .amount(order.total.subtract(order.refunded).unwrap())
+                    .await
+                    .unwrap();
+                invoice.credit_refund(&fee).await.unwrap();
+                let (_, invoice) = settled(&order, &invoice).await;
+                assert_eq!(invoice.credited, invoice.total);
+            };
+
+            // Its money made again: its credit note gives that back already...
+            let (order, invoice, failed, credit) = bought().await;
+            let again = order.refund().amount(failed.amount).await.unwrap();
+            for _ in 0..2 {
+                let skipped = invoice.credit_refund(&again).await.unwrap_err();
+                assert!(skipped.is_already_issued(), "{skipped}");
+                assert!(skipped.to_string().contains(&credit.name()), "{skipped}");
+            }
+            settled(&order, &invoice).await;
+            // ...so the tickets left, then the card fee they kept, are credited in full.
+            let rest = order.refund().await.unwrap();
+            let credit = invoice.credit_refund(&rest).await.unwrap();
+            assert_eq!((credit.total, credit.tax), (rest.amount, rest.tax));
+            fee_back(&order, &invoice).await;
+
+            // Everything left, the failed ticket's money among it: what's beyond the credit note,
+            // by its parts...
+            let (order, invoice, failed, _) = bought().await;
+            let rest = order.refund().await.unwrap();
+            let credit = invoice.credit_refund(&rest).await.unwrap();
+            assert_eq!(
+                (credit.total, credit.tax),
+                (
+                    rest.amount.subtract(failed.amount).unwrap(),
+                    rest.tax.subtract(failed.tax).unwrap()
+                )
+            );
+            assert_eq!(
+                described(&credit).await,
+                ["General admission", "Booking fee"]
+            );
+            let lines = credit.lines().get().await.unwrap();
+            assert_eq!(lines[0].quantity, "2");
+            assert!(
+                invoice
+                    .credit_refund(&rest)
+                    .await
+                    .unwrap_err()
+                    .is_already_issued()
+            );
+            fee_back(&order, &invoice).await;
         })
         .await;
 }

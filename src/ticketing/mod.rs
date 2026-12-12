@@ -5,7 +5,7 @@
 //! invoice comes to exactly what the buyer was charged.
 
 use laravel_currency::{Money, Rounding};
-use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, Ticket};
+use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, RefundStatus, Ticket};
 
 use crate::models::Fixed;
 use crate::models::totals::{self, ToPrice};
@@ -125,6 +125,11 @@ impl Invoice {
     /// out the fees that aren't refundable; money alone, such as `order.refund().amount(..)`,
     /// is of every line, or once every ticket went back before it, of the fees those kept.
     ///
+    /// A refund the gateway couldn't pay, laravel-ticketing's `RefundFailed`, keeps its credit
+    /// note, as the buyer is owed it still, so a refund made again after it gives back only what
+    /// goes beyond that credit note: the same money again fails with [`Error::AlreadyIssued`],
+    /// naming it, which the listener takes as done.
+    ///
     /// ```no_run
     /// use laravel_ticketing::Order;
     ///
@@ -159,6 +164,61 @@ impl Invoice {
             }
             .into());
         }
+        // A credit note stands when its refund fails, as what the buyer is owed still, and the
+        // money can go back again in a refund after it: each refund gives back first what the
+        // credit notes before it gave back ahead of the money, so it's credited once...
+        let earlier = Refund::query()
+            .filter(Refund::order_id.eq(refund.order_id) & Refund::id.lt(refund.id))
+            .order_by(Refund::id)
+            .get()
+            .await?;
+        let notes = Self::query()
+            .filter(
+                Self::source_type.eq(REFUNDS)
+                    & Self::source_id
+                        .is_in(earlier.iter().map(|refund| refund.id).collect::<Vec<_>>()),
+            )
+            .get()
+            .await?;
+        let mut ahead = [0; 3];
+        for earlier in &earlier {
+            let note = notes.iter().find(|note| note.source_id == Some(earlier.id));
+            // ponytail: a note's fees are taken as this gives them now, exact unless a refund
+            // before it failed after it was made; keep each note's fees if that matters.
+            let given = note.map_or([0; 3], |note| {
+                [
+                    note.total.amount,
+                    note.tax.amount,
+                    beyond(earlier, ahead)[2],
+                ]
+            });
+            let paid = match earlier.status {
+                RefundStatus::Failed => [0; 3],
+                _ => [
+                    earlier.amount.amount,
+                    earlier.tax.amount,
+                    earlier.fees.amount,
+                ],
+            };
+            for at in 0..3 {
+                ahead[at] = (ahead[at] + given[at] - paid[at]).max(0);
+            }
+            // ...its tax and fees only while some of its amount is.
+            if ahead[0] == 0 {
+                ahead = [0; 3];
+            }
+        }
+        let [amount, tax, fees] = beyond(refund, ahead);
+        if amount == 0 {
+            let by = notes.iter().max_by_key(|note| note.source_id);
+            return Err(Error::AlreadyIssued {
+                invoice: by.map_or_else(|| self.name(), Self::name),
+            }
+            .into());
+        }
+        let mut part = refund.clone();
+        (part.amount.amount, part.tax.amount, part.fees.amount) = (amount, tax, fees);
+
         let order = Order::find_or_fail(refund.order_id).await?;
         let mapped = map(&order).await?;
         let tickets = refund.tickets().get().await?;
@@ -183,7 +243,7 @@ impl Invoice {
             .iter()
             .map(|line| line.id)
             .collect();
-        for (line, fixed) in shares(&mapped, &ids, of, refund, &tickets)? {
+        for (line, fixed) in shares(&mapped, &ids, of, &part, &tickets)? {
             credit = credit.fixed_line(line, fixed);
         }
         credit.await
@@ -359,6 +419,18 @@ fn shares(
         ));
     }
     Ok(lines)
+}
+
+/// What of `refund`'s amount, tax and fees, in minor units, goes beyond what credit notes gave
+/// back `ahead` of the money: all of it when nothing is.
+fn beyond(refund: &Refund, ahead: [i64; 3]) -> [i64; 3] {
+    let amount = (refund.amount.amount - ahead[0]).max(0);
+    let rest = |part: Money, ahead: i64| (part.amount - ahead).min(amount).max(0);
+    [
+        amount,
+        rest(refund.tax, ahead[1]),
+        rest(refund.fees, ahead[2]),
+    ]
 }
 
 /// `total` shared by `weights`, the leftovers to the largest remainders; evenly when every
