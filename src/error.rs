@@ -46,9 +46,8 @@ pub enum Error {
     #[status(409)]
     Issued { invoice: String },
 
-    /// It's issued already: a draft issued twice, or the one document of a laravel-ticketing
-    /// order or refund made again. Nothing changed, so a listener delivered twice takes it as
-    /// done.
+    /// It's issued already: a draft issued twice, or the one document of a record, as `source`
+    /// named it, made again. Nothing changed, so a listener delivered twice takes it as done.
     #[error(
         "{invoice} is issued already, so nothing changed: a listener delivered twice can take it as done, with error.is_already_issued()"
     )]

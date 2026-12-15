@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.1.1
+## 0.1.2
+
+Released on 2026-12-15. No migrations and no new errors; nothing to change when upgrading.
+
+- `PendingInvoice::fixed_line(line, taxes)` and `CreditNote::fixed_line(..)`: a line whose taxes were worked out elsewhere, such as by Stripe Tax, kept as given whatever `INVOICES_TAX_ROUNDING` says, so the invoice comes to what was charged to the cent. Taxes that aren't one for each of the line's taxes, in its currency and on its side of zero, fail with `Error::InvalidLine`.
+- `PendingInvoice::source(table, id)` and `CreditNote::source(..)`: the record it's made for, such as a shop's order or refund, which has one document on any number of servers; a second fails with `Error::AlreadyIssued`. `Invoice::of_source(table, id)` finds it.
+- `Error::AlreadyIssued` for a record's second document names the first, such as `INV-2026-00001`, for two servers at once too, where it named the record. The `ticketing` feature uses the calls above.
 
 Released on 2026-12-12. No migrations and no new errors; nothing to change when upgrading.
 

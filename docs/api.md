@@ -39,7 +39,7 @@ make it with `Invoice::make()`.
 | `credited_invoice_id` | `Option<i64>` | For a credit note, the invoice it corrects |
 | `seller`, `buyer` | `Party` | As they were when it was made (JSON columns) |
 | `buyer_type`, `buyer_id` | `Option<String>`, `Option<i64>` | The model it's made out to, by table and key |
-| `source_type`, `source_id` | `Option<String>`, `Option<i64>` | The record it was made from, its only document: `ticketing_orders` and the order's id, or for a refund's credit note `ticketing_refunds` and the refund's |
+| `source_type`, `source_id` | `Option<String>`, `Option<i64>` | The record it was made for, as `source(table, id)` named it, its only document: such as `shop_orders` and the order's id, or with the `ticketing` feature `ticketing_orders`, or for a refund's credit note `ticketing_refunds` and the refund's |
 | `issue_date`, `supply_date`, `due_date` | `Option<Date>` | |
 | `due_days` | `Option<i64>` | For a draft without a due date: days from issue |
 | `notes`, `payment_terms` | `Option<String>` | |
@@ -66,6 +66,7 @@ make it with `Invoice::make()`.
 | `credit()` | `CreditNote` | See [Credit notes](#credit-notes) |
 | `credited_invoice()` | `Option<Invoice>` | For a credit note |
 | `credit_notes()` | query of `Invoice` | Its credit notes, oldest first |
+| `Invoice::of_source(table, id)` | `Option<Invoice>` | The invoice or credit note made for that record, as `source(table, id)` named it |
 | `document()` | `Document` | What its templates show |
 | `html()` | `laravel::view::Html` | The `invoices::invoice` view: a response, or `.into_string()` |
 | `pdf()` | `Vec<u8>` | Feature `pdf`: the kept PDF, kept now if it wasn't; a draft's rendered each time |
@@ -89,6 +90,8 @@ and the kept PDF itself, whatever the draft's row says. Bulk query writes skip m
 | `seller(Party)`, `seller(&organization)` | Anything `IntoSeller`; an organization with the `organization` feature, which also numbers it apart, and whose settings that can't be a seller's details fail `save()` and `issue()` with `Error::Config` |
 | `organization(id)` | Number it for a seller organization of your own |
 | `line(Line)`, `lines(lines)` | In order |
+| `fixed_line(Line, taxes)` | A line whose taxes were worked out elsewhere, such as by Stripe Tax: one `Money` for each of its taxes, in order, kept whatever `INVOICES_TAX_ROUNDING` says; its amount is its own. `Error::InvalidLine` for a tax too many or too few, in another currency, or on the other side of zero |
+| `source(table, id)` | The record it's made for, such as `("shop_orders", order.id)`: its only document, so a second fails `save()` and `issue()` with `Error::AlreadyIssued` naming the first, on any number of servers |
 | `currency(Currency)` | For a draft without lines; otherwise its lines' |
 | `series(name)` | One the provider was given |
 | `supplied_on(Date)` | Shown when it isn't the issue date |
@@ -139,6 +142,8 @@ credit note, an `Invoice` of kind `CreditNote` in the `credit_note` series.
 | (nothing) | Everything left of every line |
 | `quantity(&line, n)` | `n` of `line`, one of `invoice.lines()`: its share of the line's amount, discount and taxes; the last share takes what's left |
 | `line(Line)` | A line of its own, priced as an invoice's |
+| `fixed_line(Line, taxes)` | A line of its own with its taxes as given, as `PendingInvoice::fixed_line` |
+| `source(table, id)` | The record it's made for, such as a refund: a second credit note of it fails with `Error::AlreadyIssued` naming the first |
 | `notes(text)` | |
 
 Refused with `Error::OverCredit` past the invoice's total or a line's quantity, for nothing or
@@ -290,12 +295,12 @@ message is logged at `debug`. `InvoicesError`, implemented for `laravel::Error`,
 | Variant | Status | When |
 | --- | --- | --- |
 | `Issued { invoice }` | 409 | A change to an issued invoice or a line of it |
-| `AlreadyIssued { invoice }` | 409 | Done already, nothing changed: a draft issued twice, an order's invoice or a refund's credit note made again, or a refund of what a failed refund's credit note gave back (`invoice`, its number; for two servers at once, `The invoice of ticketing_orders 5`) |
+| `AlreadyIssued { invoice }` | 409 | Done already, nothing changed: a draft issued twice, a second invoice or credit note of a `source`, such as an order's or a refund's made again, or a refund of what a failed refund's credit note gave back (`invoice`, the first's number; `The invoice of shop_orders 5` when it can't be read) |
 | `AlreadyPaid { invoice }` | 409 | Done already: marked paid twice |
 | `AlreadyVoided { invoice }` | 409 | Done already: voided twice |
 | `NotAllowed { invoice, action, message, hint }` | 409 | A step it can't take from where it is: voided while `INVOICES_ALLOW_VOID` is off, when paid or credited, paid or credited when void, a draft paid or credited, a credit note voided, credited or issued through the model; `hint` is the developer's, and never in JSON |
 | `Incomplete { invoice, message, hint }` | 422 | Issued without lines, a buyer or a seller; saved without a line or a currency; an unpaid order |
-| `InvalidLine { line, message }` | 422 | A quantity, percent, discount or currency an invoice can't take |
+| `InvalidLine { line, message }` | 422 | A quantity, percent, discount or currency an invoice can't take, or a fixed line's taxes that aren't one for each of its taxes, in its currency and on its side of zero |
 | `OverCredit { invoice, message }` | 422 | More than is left of the invoice or a line, nothing of a line, or a line it doesn't have |
 | `Config { setting, message }` | 500 | A setting, a pattern, a series, a disk or an organization's `settings.invoices` that isn't one; another document's file at a PDF's path |
 | `Render { message }` | 500 | The PDF template didn't compile: Typst's errors with line and column, or the characters no font has |

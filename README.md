@@ -47,6 +47,7 @@ let theirs = user.invoices().find_or_fail(invoice.id).await?;  // or a 404 for a
 - [Numbers](#numbers)
 - [Paid and void](#paid-and-void)
 - [Credit notes](#credit-notes)
+- [Invoice an amount another system computed](#invoice-an-amount-another-system-computed)
 - [Show, download and send it](#show-download-and-send-it)
 - [Listen for events](#listen-for-events)
 - [Refusals](#refusals)
@@ -58,13 +59,12 @@ let theirs = user.invoices().find_or_fail(invoice.id).await?;  // or a 404 for a
 
 ## Install
 
-Requirements: Rust 1.99 and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or MySQL. The package
-isn't on crates.io yet; add it from git:
+Requirements: Rust 1.99 and `laravel-rust` 0.3.0, on SQLite, PostgreSQL or MySQL.
 
 ```toml
 [dependencies]
-laravel-invoices = { git = "https://github.com/riseno/laravel-invoices" } # features: "organization", "ticketing"
-laravel-currency = "0.1"                                                   # Money, as the examples use it
+laravel-invoices = "0.1"   # features: "organization", "ticketing"
+laravel-currency = "0.1"   # Money, as the examples use it
 ```
 
 `laravel_invoices::prelude` has laravel-currency's `Money`, `Currency` and `Rounding` too.
@@ -316,6 +316,46 @@ its quantity, on any number of servers. A credit note names each line once and c
 than nothing, or it's refused with `Error::OverCredit`; charge for more with an invoice. Only
 `invoice.credit()` issues one: `issue()` refuses a draft credit note made through the model, as
 it wouldn't count against its invoice.
+
+## Invoice an amount another system computed
+
+When your shop's taxes come from elsewhere, such as Stripe Tax, give each line what its taxes
+came to with `fixed_line`, and name the order with `source`, so its invoice comes to what was
+charged to the cent and the order has one invoice:
+
+```rust,no_run
+use laravel_invoices::prelude::*;
+
+# async fn example(order_id: i64, refund_id: i64, user: impl HasInvoices) -> laravel::Result<()> {
+let sales_tax = || Tax::new("Sales tax", "8.875");
+let invoice = Invoice::make()
+    .buyer(&user)
+    .source("shop_orders", order_id)   // the order's only invoice
+    .fixed_line(Line::new("Hoodie", Money::of("40.00", "USD")?).tax(sales_tax()), [Money::of("3.55", "USD")?])
+    .fixed_line(Line::new("Shipping", Money::of("5.00", "USD")?).tax(sales_tax()), [Money::of("0.44", "USD")?])
+    .issue()
+    .await?;                           // 48.99, as Stripe charged
+
+// The hoodie refunded, later:
+if let Some(invoice) = Invoice::of_source("shop_orders", order_id).await? {
+    let credit_note = invoice
+        .credit()
+        .source("shop_refunds", refund_id)   // the refund's only credit note
+        .fixed_line(Line::new("Hoodie", Money::of("40.00", "USD")?).tax(sales_tax()), [Money::of("3.55", "USD")?])
+        .await?;
+}
+# Ok(()) }
+```
+
+A fixed line's taxes are given one for each of its taxes, in order, and kept as they are,
+whatever `INVOICES_TAX_ROUNDING` says; its amount is its own, its quantity at its unit price
+less its discount, and the invoice's totals and each rate's tax add those up. A tax in another
+currency than its line, on the other side of zero, or one too many or too few, is refused with
+`Error::InvalidLine`. A record named with `source` has one document, on any number of servers:
+a second invoice of the order, or credit note of the refund, fails with `Error::AlreadyIssued`
+naming the first, which a webhook delivered twice takes as done (see [Refusals](#refusals)).
+`Invoice::of_source(table, id)` finds it. Give a refund's credit note the refund, not its order,
+as one record names one document.
 
 ## Show, download and send it
 

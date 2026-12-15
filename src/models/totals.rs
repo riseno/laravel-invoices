@@ -81,8 +81,8 @@ impl TaxTotal {
 }
 
 /// A line to price: what it comes to before tax is added, its taxes, and, for a line whose taxes
-/// were worked out elsewhere (a credit of an invoice's line, a laravel-ticketing order's), what
-/// each of them came to.
+/// were worked out elsewhere (a fixed line, a credit of an invoice's line), what each of them
+/// came to.
 pub(crate) struct ToPrice {
     pub description: String,
     pub amount: Money,

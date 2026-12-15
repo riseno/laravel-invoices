@@ -9,7 +9,7 @@ use laravel_ticketing::{LineKind, Order, OrderLine, OrderStatus, Refund, RefundS
 
 use crate::models::Fixed;
 use crate::models::totals::{self, ToPrice};
-use crate::{Error, Invoice, InvoiceKind, Line, PendingInvoice, Tax, TaxRounding};
+use crate::{Error, Invoice, Line, PendingInvoice, Tax, TaxRounding};
 
 /// The table an invoice made from an order names as its source.
 const ORDERS: &str = "ticketing_orders";
@@ -19,7 +19,9 @@ const REFUNDS: &str = "ticketing_refunds";
 /// An order's line as an invoice's, with what it came to, and what a refund shares out by.
 struct Mapped {
     line: Line,
-    fixed: Fixed,
+    /// What the line comes to, and each of its taxes.
+    amount: Money,
+    taxes: Vec<Money>,
     /// For a fee, whether a refund gives back its share.
     fee: Option<bool>,
     ticket_type_id: Option<i64>,
@@ -67,9 +69,9 @@ impl Invoice {
             .iter()
             .map(|mapped| ToPrice {
                 description: mapped.line.description.clone(),
-                amount: mapped.fixed.amount,
+                amount: mapped.amount,
                 taxes: mapped.line.taxes.clone(),
-                given: Some(mapped.fixed.taxes.clone()),
+                given: Some(mapped.taxes.clone()),
             })
             .collect();
         let total = totals::price(
@@ -91,7 +93,7 @@ impl Invoice {
             .currency(order.total.currency)
             .source(ORDERS, order.id);
         for mapped in mapped {
-            pending = pending.fixed_line(mapped.line, mapped.fixed);
+            pending = pending.fixed_line(mapped.line, mapped.taxes);
         }
         Ok(pending)
     }
@@ -106,14 +108,7 @@ impl Invoice {
     /// # Ok(()) }
     /// ```
     pub async fn of_order(order: &Order) -> laravel::Result<Option<Self>> {
-        Self::query()
-            .filter(
-                Self::source_type.eq(ORDERS)
-                    & Self::source_id.eq(order.id)
-                    & Self::kind.eq(InvoiceKind::Invoice),
-            )
-            .first()
-            .await
+        Self::of_source(ORDERS, order.id).await
     }
 
     /// A credit note for a laravel-ticketing refund of the order this invoice was made for, and
@@ -154,11 +149,7 @@ impl Invoice {
                 )
                 .into());
         }
-        let credited = Self::query()
-            .filter(Self::source_type.eq(REFUNDS) & Self::source_id.eq(refund.id))
-            .first()
-            .await?;
-        if let Some(credit_note) = credited {
+        if let Some(credit_note) = Self::of_source(REFUNDS, refund.id).await? {
             return Err(Error::AlreadyIssued {
                 invoice: credit_note.name(),
             }
@@ -244,7 +235,7 @@ impl Invoice {
             .map(|line| line.id)
             .collect();
         for (line, fixed) in shares(&mapped, &ids, of, &part, &tickets)? {
-            credit = credit.fixed_line(line, fixed);
+            credit = credit.given(line, fixed);
         }
         credit.await
     }
@@ -297,13 +288,10 @@ async fn map(order: &Order) -> laravel::Result<Vec<Mapped>> {
             invoice_line = invoice_line.discount(discount);
         }
         mapped.push(Mapped {
+            // A whole quantity at its unit price, so the rounding is never used...
+            amount: invoice_line.amount(Rounding::HalfUp)?,
             line: invoice_line,
-            fixed: Fixed {
-                amount: line.amount.subtract(discount).map_err(Error::from)?,
-                discount,
-                taxes: taxes.iter().map(|tax| tax.amount).collect(),
-                credits_line_id: None,
-            },
+            taxes: taxes.iter().map(|tax| tax.amount).collect(),
             fee,
             ticket_type_id: line.ticket_type_id,
             seat_id: line.seat_id,
@@ -333,15 +321,15 @@ fn shares(
         if picked.is_empty() { all } else { picked }
     };
     let weight = |money: &Money| money.amount.unsigned_abs();
-    let taxes: Vec<(usize, usize)> = over(|line| !line.fixed.taxes.is_empty())
+    let taxes: Vec<(usize, usize)> = over(|line| !line.taxes.is_empty())
         .into_iter()
-        .flat_map(|at| (0..mapped[at].fixed.taxes.len()).map(move |index| (at, index)))
+        .flat_map(|at| (0..mapped[at].taxes.len()).map(move |index| (at, index)))
         .collect();
     let tax_shares = share(
         refund.tax,
         &taxes
             .iter()
-            .map(|&(at, index)| weight(&mapped[at].fixed.taxes[index]))
+            .map(|&(at, index)| weight(&mapped[at].taxes[index]))
             .collect::<Vec<_>>(),
     )?;
     let fees = over(|line| line.fee.is_some());
@@ -349,7 +337,7 @@ fn shares(
         refund.fees,
         &fees
             .iter()
-            .map(|&at| weight(&mapped[at].fixed.amount))
+            .map(|&at| weight(&mapped[at].amount))
             .collect::<Vec<_>>(),
     )?;
     let mut added = Money::zero(refund.amount.currency)?;
@@ -364,7 +352,7 @@ fn shares(
         rest,
         &sold
             .iter()
-            .map(|&at| weight(&mapped[at].fixed.amount))
+            .map(|&at| weight(&mapped[at].amount))
             .collect::<Vec<_>>(),
     )?;
 
@@ -411,8 +399,7 @@ fn shares(
         lines.push((
             credit,
             Fixed {
-                amount: amounts[at],
-                discount: Money::zero(refund.amount.currency)?,
+                amounts: Some((amounts[at], Money::zero(refund.amount.currency)?)),
                 taxes: line_taxes,
                 credits_line_id: back.and(ids.get(at).copied()),
             },

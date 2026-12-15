@@ -135,7 +135,8 @@ pub struct Invoice {
     pub buyer_type: Option<String>,
     /// That model's key.
     pub buyer_id: Option<i64>,
-    /// The table of the record it was made from, such as `ticketing_orders`, if it was.
+    /// The table of the record it was made for, as [`source`](PendingInvoice::source) named
+    /// it, such as `shop_orders` or `ticketing_orders`, if it was.
     pub source_type: Option<String>,
     /// That record's key.
     pub source_id: Option<i64>,
@@ -289,6 +290,24 @@ impl Invoice {
         Self::query()
             .filter(Self::credited_invoice_id.eq(self.id))
             .order_by(Self::id)
+    }
+
+    /// The invoice or credit note made for the record `id` of `table`, as
+    /// [`source`](PendingInvoice::source) named it, if one was: an order's invoice, to credit
+    /// its refund.
+    ///
+    /// ```no_run
+    /// # async fn example(order_id: i64) -> laravel::Result<()> {
+    /// if let Some(invoice) = laravel_invoices::Invoice::of_source("shop_orders", order_id).await? {
+    ///     println!("order {order_id} is {}", invoice.name());
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn of_source(table: &str, id: i64) -> laravel::Result<Option<Self>> {
+        Self::query()
+            .filter(Self::source_type.eq(table) & Self::source_id.eq(id))
+            .first()
+            .await
     }
 
     /// The invoice `id` as its row is now, its lock taken first: a write that checks it waits

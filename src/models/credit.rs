@@ -45,8 +45,8 @@ pub struct CreditNote {
     /// Lines of its own, with their amounts when they were worked out elsewhere.
     lines: Vec<(Line, Option<Fixed>)>,
     notes: Option<String>,
-    /// The record it's made from, such as a laravel-ticketing refund.
-    source: Option<(&'static str, i64)>,
+    /// The record it's made for, such as a refund.
+    source: Option<(String, i64)>,
 }
 
 impl Invoice {
@@ -112,23 +112,52 @@ impl CreditNote {
         self
     }
 
-    /// A line whose amounts were worked out elsewhere, such as a laravel-ticketing refund's.
-    #[cfg_attr(
-        not(feature = "ticketing"),
-        allow(dead_code, reason = "only the ticketing feature gives these")
-    )]
-    pub(crate) fn fixed_line(mut self, line: Line, fixed: Fixed) -> Self {
+    /// Give back a line of its own whose taxes were worked out elsewhere, such as a refund
+    /// Stripe Tax computed, kept as they are: see
+    /// [`PendingInvoice::fixed_line`].
+    ///
+    /// ```no_run
+    /// use laravel_currency::Money;
+    /// use laravel_invoices::{Line, Tax};
+    ///
+    /// # async fn example(invoice: laravel_invoices::Invoice) -> laravel::Result<()> {
+    /// let credit_note = invoice
+    ///     .credit()
+    ///     .fixed_line(
+    ///         Line::new("Hoodie", Money::of("40.00", "USD")?).tax(Tax::new("Sales tax", "8.875")),
+    ///         [Money::of("3.55", "USD")?],
+    ///     )
+    ///     .await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn fixed_line(self, line: Line, taxes: impl IntoIterator<Item = Money>) -> Self {
+        self.given(
+            line,
+            Fixed {
+                amounts: None,
+                taxes: taxes.into_iter().collect(),
+                credits_line_id: None,
+            },
+        )
+    }
+
+    /// A line with its `fixed` amounts.
+    pub(crate) fn given(mut self, line: Line, fixed: Fixed) -> Self {
         self.lines.push((line, Some(fixed)));
         self
     }
 
-    /// The record it's made from, of which it's the only one.
-    #[cfg_attr(
-        not(feature = "ticketing"),
-        allow(dead_code, reason = "only the ticketing feature gives one")
-    )]
-    pub(crate) fn source(mut self, table: &'static str, id: i64) -> Self {
-        self.source = Some((table, id));
+    /// The record it's made for, such as your shop's refund, by its table and key: it's that
+    /// record's only credit note, as [`PendingInvoice::source`] says, so the same refund
+    /// credited again fails with [`Error::AlreadyIssued`], naming the first.
+    ///
+    /// ```no_run
+    /// # async fn example(invoice: laravel_invoices::Invoice, refund_id: i64) -> laravel::Result<()> {
+    /// let credit_note = invoice.credit().source("shop_refunds", refund_id).await?;
+    /// # Ok(()) }
+    /// ```
+    pub fn source(mut self, table: impl Into<String>, id: i64) -> Self {
+        self.source = Some((table.into(), id));
         self
     }
 
@@ -176,8 +205,8 @@ impl CreditNote {
         if let Some(notes) = &self.notes {
             pending = pending.notes(notes.clone());
         }
-        if let Some((table, id)) = self.source {
-            pending = pending.source(table, id);
+        if let Some((table, id)) = &self.source {
+            pending = pending.source(table.clone(), *id);
         }
 
         // A line asked for twice would be given back twice from what was left before...
@@ -214,12 +243,12 @@ impl CreditNote {
             let Some((credit, fixed)) = share(&invoice, line, &before, quantity, rounding)? else {
                 continue;
             };
-            pending = pending.fixed_line(credit, fixed);
+            pending = pending.given(credit, fixed);
             any = true;
         }
         for (line, fixed) in &self.lines {
             pending = match fixed {
-                Some(fixed) => pending.fixed_line(line.clone(), fixed.clone()),
+                Some(fixed) => pending.given(line.clone(), fixed.clone()),
                 None => pending.line(line.clone()),
             };
         }
@@ -380,8 +409,7 @@ fn share(
     Ok(Some((
         credit,
         Fixed {
-            amount,
-            discount,
+            amounts: Some((amount, discount)),
             taxes,
             credits_line_id: Some(line.id),
         },

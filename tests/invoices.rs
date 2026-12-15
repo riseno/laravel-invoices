@@ -1401,3 +1401,90 @@ async fn a_years_counter_is_made_before_the_first_issue_of_it_starts() {
         })
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fixed_lines_keep_the_taxes_they_were_given_whatever_the_rounding() {
+    for rounding in ["total", "line"] {
+        let cluster = common::cluster_with(1, |builder, _| {
+            builder.with_env("INVOICES_TAX_ROUNDING", rounding)
+        })
+        .await;
+        cluster.travel_to("2026-12-11T09:30:00Z");
+        cluster
+            .on(0, async || {
+                // Books whose 0.066 of VAT another system rounded down, where this one would
+                // give 0.20 or 0.21 for the three...
+                let book = || Line::new("Book", eur("0.33")).tax(vat("20"));
+                let refusals = [
+                    (book(), vec![], "was given 0 for 1"),
+                    (book(), vec![eur("0.06"), eur("0.01")], "was given 2 for 1"),
+                    (
+                        book(),
+                        vec![Money::of("0.06", "USD").unwrap()],
+                        "give its taxes in its currency",
+                    ),
+                    (book(), vec![eur("-0.06")], "on its line's side of zero"),
+                    (
+                        Line::new("Deposit paid", eur("10.00"))
+                            .quantity(-1)
+                            .tax(vat("20")),
+                        vec![eur("2.00")],
+                        "on its line's side of zero",
+                    ),
+                ];
+                for (line, taxes, message) in refusals {
+                    let refused = Invoice::make()
+                        .buyer(Party::new("Acme"))
+                        .fixed_line(line, taxes)
+                        .issue()
+                        .await
+                        .unwrap_err();
+                    assert!(refused.is_invalid_line(), "{refused}");
+                    assert!(refused.to_string().contains(message), "{refused}");
+                }
+
+                let draft = Invoice::make()
+                    .buyer(Party::new("Acme"))
+                    .fixed_line(book(), [eur("0.06")])
+                    .fixed_line(book(), [eur("0.06")])
+                    .fixed_line(book(), [eur("0.06")])
+                    .save()
+                    .await
+                    .unwrap();
+                assert_eq!(draft.tax, eur("0.18"));
+                let invoice = draft.issue().await.unwrap();
+                assert_eq!(
+                    invoice.number.as_deref(),
+                    Some("INV-2026-00001"),
+                    "{rounding}"
+                );
+                assert_eq!(
+                    (invoice.subtotal, invoice.tax, invoice.total),
+                    (eur("0.99"), eur("0.18"), eur("1.17")),
+                    "{rounding}"
+                );
+                assert_eq!(invoice.taxes[0].amount, eur("0.18"));
+                for line in invoice.lines().get().await.unwrap() {
+                    assert_eq!((line.tax, line.total), (eur("0.06"), eur("0.39")));
+                }
+
+                let refused = invoice.credit().fixed_line(book(), []).await.unwrap_err();
+                assert!(refused.is_invalid_line(), "{refused}");
+                let credit_note = invoice
+                    .credit()
+                    .fixed_line(book(), [eur("0.06")])
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    (
+                        credit_note.number.as_deref(),
+                        credit_note.tax,
+                        credit_note.total
+                    ),
+                    (Some("CN-2026-00001"), eur("0.06"), eur("0.39")),
+                    "{rounding}"
+                );
+            })
+            .await;
+    }
+}

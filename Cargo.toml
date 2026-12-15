@@ -1,6 +1,6 @@
 [package]
 name = "laravel-invoices"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Invoices for Laravel Rust: gap-free numbering across servers, line items with discounts and taxes, totals per rate, credit notes, and HTML and PDF output that never changes after issue, on laravel-currency's Money."

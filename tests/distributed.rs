@@ -223,3 +223,87 @@ async fn ten_servers_issuing_at_once_never_number_an_invoice_whose_pdf_cant_be_m
         .on(3, async || testing::assert_issued_times(15).await)
         .await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ten_servers_invoicing_one_order_and_crediting_one_refund_at_once_make_one_of_each() {
+    let cluster = cluster(10).await;
+    cluster.travel_to("2026-12-11T09:30:00Z");
+    // A shop's webhook for its order 7, delivered to ten servers at once...
+    let results = race(&cluster, 10, |i| {
+        Box::pin(async move { order(i).source("shop_orders", 7).issue().await })
+    })
+    .await;
+    let (issued, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    assert_eq!(issued.len(), 1, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|refusal| named(refusal.as_ref().unwrap_err(), "INV-2026-00001")),
+        "{refused:?}"
+    );
+    let invoice = issued.into_iter().next().unwrap().unwrap();
+    cluster
+        .on(3, async || {
+            // ...and again later, told which invoice it has.
+            let again = order(0).source("shop_orders", 7).issue().await.unwrap_err();
+            assert!(named(&again, "INV-2026-00001"), "{again}");
+            let found = Invoice::of_source("shop_orders", 7).await.unwrap();
+            assert_eq!(found.map(|found| found.id), Some(invoice.id));
+            assert!(
+                Invoice::of_source("shop_orders", 8)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            testing::assert_issued_times(1).await;
+        })
+        .await;
+
+    let results = race(&cluster, 10, |_| {
+        let invoice = invoice.clone();
+        Box::pin(async move {
+            invoice
+                .credit()
+                .fixed_line(
+                    Line::new("Ticket", eur("49.00")).tax(vat("20")),
+                    [eur("9.80")],
+                )
+                .source("shop_refunds", 3)
+                .await
+        })
+    })
+    .await;
+    let (credited, refused): (Vec<_>, Vec<_>) = results.into_iter().partition(Result::is_ok);
+    assert_eq!(credited.len(), 1, "{refused:?}");
+    assert!(
+        refused
+            .iter()
+            .all(|refusal| named(refusal.as_ref().unwrap_err(), "CN-2026-00001")),
+        "{refused:?}"
+    );
+    let credit_note = credited.into_iter().next().unwrap().unwrap();
+    assert_eq!(credit_note.total, eur("58.80"));
+    cluster
+        .on(7, async || {
+            let again = invoice
+                .credit()
+                .line(Line::new("Ticket", eur("49.00")))
+                .source("shop_refunds", 3)
+                .await
+                .unwrap_err();
+            assert!(named(&again, "CN-2026-00001"), "{again}");
+            let found = Invoice::of_source("shop_refunds", 3).await.unwrap();
+            assert_eq!(found.map(|found| found.id), Some(credit_note.id));
+            let invoice = Invoice::find_or_fail(invoice.id).await.unwrap();
+            assert_eq!(invoice.credited, eur("58.80"));
+        })
+        .await;
+}
+
+/// Whether `error` is the refusal of a record's second document, naming its first.
+fn named(error: &laravel::Error, first: &str) -> bool {
+    error.is_already_issued()
+        && error
+            .to_string()
+            .starts_with(&format!("{first} is issued already"))
+}

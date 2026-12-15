@@ -431,8 +431,9 @@ pub struct InvoiceLine {
     pub total: Money,
     /// Each of its taxes, with what it comes to on the line.
     pub taxes: Json<Vec<LineTax>>,
-    /// Whether its amounts were given rather than worked out here: a credit note's share of an
-    /// invoice's line, or a line of a laravel-ticketing order. Pricing keeps them as they are.
+    /// Whether its amounts were given rather than worked out here: a line given with
+    /// `fixed_line`, a credit note's share of an invoice's line, or a line of a laravel-ticketing
+    /// order. Pricing keeps them as they are.
     #[default]
     pub fixed: bool,
     /// For a line of a credit note, the line of the invoice it gives back some of.

@@ -135,14 +135,54 @@ impl PendingInvoice {
         self
     }
 
-    /// The record it's made from, such as a laravel-ticketing order, of which it's the only one.
-    pub(crate) fn source(mut self, table: &str, id: i64) -> Self {
-        self.source = Some((table.to_owned(), id));
+    /// The record it's made for, such as your shop's order, by its table and key: it's that
+    /// record's only invoice or credit note, so a second for it fails
+    /// [`save`](Self::save) and [`issue`](Self::issue) with [`Error::AlreadyIssued`], naming
+    /// the first, on any number of servers, and a listener or webhook delivered twice takes
+    /// that as done. [`Invoice::of_source`] finds it. Give a refund's credit note the refund,
+    /// not its order, as one record names one document.
+    ///
+    /// ```no_run
+    /// # fn example(order_id: i64) {
+    /// let invoice = laravel_invoices::Invoice::make().source("shop_orders", order_id);
+    /// # }
+    /// ```
+    pub fn source(mut self, table: impl Into<String>, id: i64) -> Self {
+        self.source = Some((table.into(), id));
         self
     }
 
-    /// A line whose amounts were worked out elsewhere, kept as they are.
-    pub(crate) fn fixed_line(mut self, line: Line, fixed: Fixed) -> Self {
+    /// A line whose taxes were worked out elsewhere, such as by Stripe Tax: `taxes` is what
+    /// each of the line's taxes came to, in order, which the invoice keeps whatever
+    /// `INVOICES_TAX_ROUNDING` says, so it comes to what was charged to the cent. The line's
+    /// amount is its own, its quantity at its unit price less its discount. Give one amount
+    /// for each of its taxes, in its currency and on its side of zero, or `save` and `issue`
+    /// fail with [`Error::InvalidLine`].
+    ///
+    /// ```no_run
+    /// use laravel_currency::Money;
+    /// use laravel_invoices::{Invoice, Line, Tax};
+    ///
+    /// # fn example() -> Result<(), laravel_currency::Error> {
+    /// let invoice = Invoice::make().fixed_line(
+    ///     Line::new("Hoodie", Money::of("40.00", "USD")?).tax(Tax::new("Sales tax", "8.875")),
+    ///     [Money::of("3.55", "USD")?],
+    /// );
+    /// # Ok(()) }
+    /// ```
+    pub fn fixed_line(self, line: Line, taxes: impl IntoIterator<Item = Money>) -> Self {
+        self.given(
+            line,
+            Fixed {
+                amounts: None,
+                taxes: taxes.into_iter().collect(),
+                credits_line_id: None,
+            },
+        )
+    }
+
+    /// A line with its `fixed` amounts.
+    pub(crate) fn given(mut self, line: Line, fixed: Fixed) -> Self {
         self.lines.push((line, Some(fixed)));
         self
     }
@@ -293,39 +333,48 @@ impl PendingInvoice {
         let zero = Money::zero(currency).map_err(Error::from)?;
         let (buyer, model) = self.buyer.unwrap_or_default();
         let source = self.source.clone();
-        let invoice = Invoice::create()
-            .kind(self.kind)
-            .series(self.series.unwrap_or_else(|| self.kind.series().to_owned()))
-            .seller(self.seller.unwrap_or_else(|| config.seller()))
-            .organization_id(self.organization)
-            .credited_invoice_id(self.credited_invoice)
-            .buyer(buyer)
-            .buyer_type(model.as_ref().map(|(table, _)| table.clone()))
-            .buyer_id(model.map(|(_, id)| id))
-            .source_type(self.source.as_ref().map(|(table, _)| table.clone()))
-            .source_id(self.source.map(|(_, id)| id))
-            .supply_date(self.supply_date)
-            .due_date(self.due_date)
-            .due_days(self.due_days)
-            .notes(self.notes)
-            .payment_terms(self.payment_terms)
-            .subtotal(zero)
-            .tax(zero)
-            .total(zero)
-            .credited(zero)
-            .taxes(Json(Vec::new()))
-            .await
-            .map_err(|error| match source {
-                // Another server made this record's document at the same moment...
-                Some((table, id)) if db::is_unique_violation(&error) => Error::AlreadyIssued {
-                    invoice: format!(
+        // In a savepoint, so the transaction goes on to name the record's document: a read
+        // before this write would make SQLite's transaction a reader that can't then write...
+        let created = db::transaction(async |_| {
+            Invoice::create()
+                .kind(self.kind)
+                .series(self.series.unwrap_or_else(|| self.kind.series().to_owned()))
+                .seller(self.seller.unwrap_or_else(|| config.seller()))
+                .organization_id(self.organization)
+                .credited_invoice_id(self.credited_invoice)
+                .buyer(buyer)
+                .buyer_type(model.as_ref().map(|(table, _)| table.clone()))
+                .buyer_id(model.map(|(_, id)| id))
+                .source_type(self.source.as_ref().map(|(table, _)| table.clone()))
+                .source_id(self.source.map(|(_, id)| id))
+                .supply_date(self.supply_date)
+                .due_date(self.due_date)
+                .due_days(self.due_days)
+                .notes(self.notes)
+                .payment_terms(self.payment_terms)
+                .subtotal(zero)
+                .tax(zero)
+                .total(zero)
+                .credited(zero)
+                .taxes(Json(Vec::new()))
+                .await
+        })
+        .await;
+        let invoice = match (created, source) {
+            (Ok(invoice), _) => invoice,
+            // This record's document is made already, here or on another server...
+            (Err(error), Some((table, id))) if db::is_unique_violation(&error) => {
+                let invoice = match Invoice::of_source(&table, id).await? {
+                    Some(made) => made.name(),
+                    None => format!(
                         "The {} of {table} {id}",
                         self.kind.to_string().to_lowercase()
                     ),
-                }
-                .into(),
-                _ => error,
-            })?;
+                };
+                return Err(Error::AlreadyIssued { invoice }.into());
+            }
+            (Err(error), _) => return Err(error),
+        };
         for (line, fixed) in self.lines {
             add(&invoice, line, fixed, &config).await?;
         }
@@ -370,12 +419,13 @@ impl Invoice {
     }
 }
 
-/// What a line comes to when it was worked out elsewhere: a credit note's share of an invoice's
-/// line, or a laravel-ticketing order's line.
+/// What a line comes to when it was worked out elsewhere: a line given with
+/// [`fixed_line`](PendingInvoice::fixed_line), a credit note's share of an invoice's line, or a
+/// laravel-ticketing refund's.
 #[derive(Clone, Debug)]
 pub(crate) struct Fixed {
-    pub amount: Money,
-    pub discount: Money,
+    /// What the line comes to and its discount, when they aren't its own.
+    pub amounts: Option<(Money, Money)>,
     /// One for each of the line's taxes.
     pub taxes: Vec<Money>,
     pub credits_line_id: Option<i64>,
@@ -390,10 +440,37 @@ pub(crate) async fn add(
 ) -> laravel::Result<InvoiceLine> {
     line.check()?;
     let rounding = config.rounding;
-    let amount = match &fixed {
-        Some(fixed) => fixed.amount,
-        None => line.amount(rounding)?,
+    let (amount, discount) = match fixed.as_ref().and_then(|fixed| fixed.amounts) {
+        Some(amounts) => amounts,
+        None => (line.amount(rounding)?, line.discount_amount(rounding)?),
     };
+    if let Some(fixed) = &fixed {
+        if fixed.taxes.len() != line.taxes.len() {
+            return Err(line
+                .invalid(format!(
+                    "takes an amount for each of its taxes, in order, and was given {} for {}",
+                    fixed.taxes.len(),
+                    line.taxes.len()
+                ))
+                .into());
+        }
+        for tax in &fixed.taxes {
+            if tax.currency != amount.currency {
+                return Err(line
+                    .invalid(format!(
+                        "has a tax of {tax} and comes to {amount}: give its taxes in its currency"
+                    ))
+                    .into());
+            }
+            if tax.amount.signum() * amount.amount.signum() < 0 {
+                return Err(line
+                    .invalid(format!(
+                        "has a tax of {tax} and comes to {amount}: a tax is on its line's side of zero"
+                    ))
+                    .into());
+            }
+        }
+    }
     if amount.currency != invoice.currency() {
         return Err(line
             .invalid(format!(
@@ -412,10 +489,7 @@ pub(crate) async fn add(
             name: tax.name.clone(),
             percent: tax.rate().map(|rate| rate.to_string()).unwrap_or_default(),
             inclusive: tax.inclusive,
-            amount: fixed
-                .as_ref()
-                .and_then(|fixed| fixed.taxes.get(index).copied())
-                .unwrap_or(zero),
+            amount: fixed.as_ref().map_or(zero, |fixed| fixed.taxes[index]),
         })
         .collect();
     InvoiceLine::create()
@@ -424,10 +498,7 @@ pub(crate) async fn add(
         .quantity(line.quantity_number()?.normalized().to_string())
         .unit(line.unit.clone())
         .unit_price(line.unit_price)
-        .discount(match &fixed {
-            Some(fixed) => fixed.discount,
-            None => line.discount_amount(rounding)?,
-        })
+        .discount(discount)
         .discount_percent(
             line.discount_percent
                 .as_deref()
