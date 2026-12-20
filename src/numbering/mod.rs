@@ -255,6 +255,15 @@ impl Numbering {
         // name two documents of one seller alike...
         let mut seen: Vec<(&str, &Series)> = Vec::new();
         for (name, series) in &self.series {
+            // `invoice_counters.series` is a `varchar(64)`, and the counter row is made with
+            // `insert_or_ignore`, which MySQL's `INSERT IGNORE` would write cut, for the issue to
+            // find no row under the full name.
+            if name.chars().count() > 64 {
+                return Err(Error::config(
+                    &setting(name),
+                    "is longer than 64 characters, which the counter table keeps: give the series a shorter name",
+                ));
+            }
             series.check(&setting(name))?;
             if let Some((other, earlier)) = seen
                 .iter()
@@ -428,6 +437,16 @@ mod tests {
         assert_eq!(Series::new("A-{number:2}").format(on, 1234), "A-1234");
         assert_eq!(Series::new("{year}").period(on), "2026");
         assert_eq!(Series::new("{number}").reset(Reset::Never).period(on), "");
+    }
+
+    #[test]
+    fn a_series_name_the_counter_table_cannot_hold_is_refused() {
+        let numbering = |name: String| Numbering {
+            series: BTreeMap::from([(name, Series::new("P-{year}-{number:5}"))]),
+        };
+        let refusal = numbering("p".repeat(65)).check().unwrap_err().to_string();
+        assert!(refusal.contains("longer than 64 characters"));
+        assert!(numbering("p".repeat(64)).check().is_ok());
     }
 
     #[test]

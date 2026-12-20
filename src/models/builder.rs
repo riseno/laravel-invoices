@@ -333,8 +333,9 @@ impl PendingInvoice {
         let zero = Money::zero(currency).map_err(Error::from)?;
         let (buyer, model) = self.buyer.unwrap_or_default();
         let source = self.source.clone();
-        // In a savepoint, so the transaction goes on to name the record's document: a read
-        // before this write would make SQLite's transaction a reader that can't then write...
+        // In a savepoint, so the transaction goes on to name the record's document: PostgreSQL
+        // aborts a transaction at a unique violation. (SQLite on 0.3 also needed this write
+        // before any read; 0.4's `BEGIN IMMEDIATE` doesn't.)
         let created = db::transaction(async |_| {
             Invoice::create()
                 .kind(self.kind)

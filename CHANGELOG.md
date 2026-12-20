@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0
+
+Released on 2026-12-20. Support for Laravel Rust 0.4.0, laravel-currency 0.2 and, for the features,
+laravel-organization 0.3 and laravel-ticketing 0.3. 0.1 is for Laravel Rust 0.3. No migrations and
+no public API changed.
+
+- Needs `laravel-rust` `=0.4.0`. SQLite's transactions now start with `BEGIN IMMEDIATE`, and the
+  distributed tests pass on it. A source's invoice still inserts in a savepoint, which PostgreSQL
+  needs to go on after a unique violation; only its note about SQLite, which wanted the write
+  before any read on 0.3, is gone.
+- A series name of more than 64 characters, the length of `invoice_counters.series`, fails the
+  boot check. MySQL's `INSERT IGNORE`, which makes the counter row, cut it to 64 and wrote it, so
+  the issue found no counter under the full name.
+
 ## 0.1.2
 
 Released on 2026-12-15. No migrations and no new errors; nothing to change when upgrading.
