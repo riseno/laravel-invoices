@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.3.0
+
+Released on 2026-12-23.
+
+- Laravel Rust 0.5.0 support (`laravel-rust =0.5.0`), with laravel-currency 0.3, laravel-organization 0.5 and laravel-ticketing 0.4 for their features. 0.2 is for laravel-rust 0.4. No forced changes to the public API.
+- Writes outside a transaction, which Laravel 0.5 now runs again after a dropped connection: the status changes (paid, void), the PDF record and the counter update are guarded by the status or a null `pdf_path` in their filter, so a repeat changes no row and a counter row is only ever made with `insert_or_ignore` on a checked name; the drafts and issues run in transactions.
+
+Upgrading: no migrations.
+
 ## 0.2.0
 
 Released on 2026-12-20. Support for Laravel Rust 0.4.0, laravel-currency 0.2 and, for the features,

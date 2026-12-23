@@ -59,13 +59,13 @@ let theirs = user.invoices().find_or_fail(invoice.id).await?;  // or a 404 for a
 
 ## Install
 
-Requirements: Rust 1.99 and `laravel-rust` 0.4.0, on SQLite, PostgreSQL or MySQL. laravel-invoices
-0.2 is for Laravel Rust 0.4; 0.1 is for Laravel Rust 0.3.
+Requirements: Rust 1.99 and `laravel-rust` 0.5.0, on SQLite, PostgreSQL or MySQL. laravel-invoices
+0.3 is for Laravel Rust 0.5; 0.2 is for Laravel Rust 0.4 and 0.1 for Laravel Rust 0.3.
 
 ```toml
 [dependencies]
-laravel-invoices = "0.2"   # features: "organization", "ticketing"
-laravel-currency = "0.2"   # Money, as the examples use it
+laravel-invoices = "0.3"   # features: "organization", "ticketing"
+laravel-currency = "0.3"   # Money, as the examples use it
 ```
 
 `laravel_invoices::prelude` has laravel-currency's `Money`, `Currency` and `Rounding` too.
