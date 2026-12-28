@@ -214,7 +214,7 @@ keeps the PDF first if it isn't; subject `Invoice INV-2026-00001 from {seller}`,
 
 ## laravel-ticketing
 
-Feature `ticketing`, on laravel-ticketing 0.2.
+Feature `ticketing`, on laravel-ticketing 0.5.
 
 | Item | |
 | --- | --- |
